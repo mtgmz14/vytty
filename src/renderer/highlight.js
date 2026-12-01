@@ -163,12 +163,17 @@
       let input = this.pending + data;
       this.pending = '';
 
-      // Hold back an unterminated escape sequence at the end.
+      // Hold back an unterminated escape sequence at the end. Strings (OSC 52
+      // clipboard, titles, DCS) can be long: keep them whole so their payload
+      // is never painted as text. "ESC ]" alone also fits the single-character
+      // escape pattern, so a string only counts once its terminator is there.
       const lastEsc = input.lastIndexOf('\x1b');
-      if (lastEsc !== -1 && input.length - lastEsc < 256) {
+      if (lastEsc !== -1) {
+        const isString = /[\]P^_X]/.test(input[lastEsc + 1] || '');
         ESC_RE.lastIndex = lastEsc;
         const m = ESC_RE.exec(input);
-        if (!m || m.index !== lastEsc) {
+        const complete = m && m.index === lastEsc && (!isString || m[0].length > 2);
+        if (!complete && input.length - lastEsc < (isString ? 1 << 20 : 256)) {
           this.pending = input.slice(lastEsc);
           input = input.slice(0, lastEsc);
         }
@@ -200,7 +205,7 @@
           const p = this.pending;
           this.pending = '';
           flush(p.startsWith('\x1b') ? p : this.paint(p));
-        }, 30);
+        }, /^\x1b[\]P^_X]/.test(this.pending) ? 1000 : 30); // a long string may take several packets
       }
     }
 

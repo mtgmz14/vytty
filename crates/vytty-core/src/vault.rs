@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use crate::remember;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
@@ -79,6 +80,7 @@ struct Inner {
 
 pub struct Vault {
     file: PathBuf,
+    remember_file: PathBuf,
     inner: Mutex<Inner>,
 }
 
@@ -88,7 +90,67 @@ fn new_salt() -> String {
 
 impl Vault {
     pub fn new(file: PathBuf) -> Self {
-        Vault { file, inner: Mutex::new(Inner { key: None, data: None, loaded: false }) }
+        let remember_file = file.with_file_name("vault.remember.json");
+        Vault { file, remember_file, inner: Mutex::new(Inner { key: None, data: None, loaded: false }) }
+    }
+
+    fn remembered(&self, g: &Inner) -> Option<remember::Stored> {
+        let d = g.data.as_ref().filter(|d| d.mode == "master")?;
+        let st: remember::Stored = read_json(&self.remember_file).and_then(|v| serde_json::from_value(v).ok())?;
+        (st.salt == d.salt).then_some(st)
+    }
+
+    fn forget_inner(&self) {
+        if let Some(st) = read_json(&self.remember_file).and_then(|v| serde_json::from_value::<remember::Stored>(v).ok()) {
+            remember::forget(&st);
+        }
+        let _ = std::fs::remove_file(&self.remember_file);
+    }
+
+    fn remember_inner(&self, g: &Inner) -> Result<()> {
+        let (Some(d), Some(key)) = (g.data.as_ref(), g.key.as_ref()) else { bail!("Unlock the vault first") };
+        if d.mode != "master" {
+            bail!("The vault has no master password");
+        }
+        self.forget_inner();
+        let st = remember::protect(&d.salt, key)?;
+        write_json(&self.remember_file, &serde_json::to_value(st)?)?;
+        Ok(())
+    }
+
+    /// Keeps the unlocked key protected by the OS for this user, so the next
+    /// start unlocks without asking.
+    pub fn remember(&self) -> Result<Value> {
+        let g = self.inner.lock().unwrap();
+        self.remember_inner(&g)?;
+        Ok(self.status_of(&g))
+    }
+
+    pub fn forget(&self) -> Value {
+        let g = self.inner.lock().unwrap();
+        self.forget_inner();
+        self.status_of(&g)
+    }
+
+    /// Unlocks with the remembered key; a stale or unreadable entry is dropped.
+    pub fn unlock_remembered(&self) -> Result<Value> {
+        let mut g = self.inner.lock().unwrap();
+        self.load(&mut g);
+        let st = self.remembered(&g).ok_or_else(|| anyhow!("Nothing remembered"))?;
+        let res = remember::unprotect(&st).and_then(|key| match open(&key, &g.data.as_ref().unwrap().check) {
+            Ok(t) if t == CHECK_PLAINTEXT => Ok(key),
+            _ => Err(anyhow!("The remembered key does not match")),
+        });
+        match res {
+            Ok(key) => {
+                g.key = Some(key);
+                Ok(self.status_of(&g))
+            }
+            Err(e) => {
+                self.forget_inner();
+                Err(e)
+            }
+        }
     }
 
     fn load(&self, g: &mut Inner) {
@@ -103,8 +165,10 @@ impl Vault {
         Ok(())
     }
 
-    fn status_of(g: &Inner) -> Value {
+    fn status_of(&self, g: &Inner) -> Value {
         json!({
+            "remembered": self.remembered(g).is_some(),
+            "canRemember": remember::supported(),
             "exists": g.data.is_some(),
             "mode": g.data.as_ref().map(|d| json!(d.mode)).unwrap_or(Value::Null),
             "unlocked": g.key.is_some(),
@@ -115,7 +179,7 @@ impl Vault {
     pub fn status(&self) -> Value {
         let mut g = self.inner.lock().unwrap();
         self.load(&mut g);
-        Self::status_of(&g)
+        self.status_of(&g)
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -133,11 +197,12 @@ impl Vault {
     pub fn create(&self, password: &str) -> Result<Value> {
         let mut g = self.inner.lock().unwrap();
         let (data, key) = Self::fresh(password, Map::new())?;
+        self.forget_inner();
         self.persist(&data)?;
         g.data = Some(data);
         g.loaded = true;
         g.key = Some(key);
-        Ok(Self::status_of(&g))
+        Ok(self.status_of(&g))
     }
 
     fn unlock_inner(&self, g: &mut Inner, password: &str) -> Result<()> {
@@ -156,13 +221,13 @@ impl Vault {
     pub fn unlock(&self, password: &str) -> Result<Value> {
         let mut g = self.inner.lock().unwrap();
         self.unlock_inner(&mut g, password)?;
-        Ok(Self::status_of(&g))
+        Ok(self.status_of(&g))
     }
 
     pub fn lock(&self) -> Value {
         let mut g = self.inner.lock().unwrap();
         g.key = None;
-        Self::status_of(&g)
+        self.status_of(&g)
     }
 
     /// The secret stored for `id` ({} when there is none). Fails while locked.
@@ -235,20 +300,26 @@ impl Vault {
         for (id, text) in plain {
             data.entries.insert(id, serde_json::to_value(seal(&new_key, &text))?);
         }
+        let was_remembered = self.remembered(&g).is_some();
         self.persist(&data)?;
         g.data = Some(data);
         g.key = Some(new_key);
-        Ok(Self::status_of(&g))
+        self.forget_inner();
+        if was_remembered && !new_password.is_empty() {
+            let _ = self.remember_inner(&g);
+        }
+        Ok(self.status_of(&g))
     }
 
     /// Drops the vault entirely (forgotten master password).
     pub fn reset(&self) -> Value {
         let mut g = self.inner.lock().unwrap();
+        self.forget_inner();
         let _ = std::fs::remove_file(&self.file);
         g.data = None;
         g.key = None;
         g.loaded = true;
-        Self::status_of(&g)
+        self.status_of(&g)
     }
 
     /// Secrets of `ids`, encrypted with an export password: { salt, box }.
@@ -330,6 +401,47 @@ mod tests {
         assert_eq!(again.get("s2").unwrap()["password"], json!("pw-1"));
         v.reset();
         assert_eq!(v.status()["exists"], json!(false));
+        assert!(!dir.join("vault.remember.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Runs where the OS store works (Windows CI, a Linux desktop with a
+    /// keyring); elsewhere `remember` must fail cleanly and change nothing.
+    #[test]
+    fn remember_on_this_computer() {
+        let (v, dir) = tmp_vault();
+        v.create("master-pw").unwrap();
+        v.set("s1", &sec(&[("password", "pw-1")])).unwrap();
+        match v.remember() {
+            Ok(st) => {
+                assert_eq!(st["remembered"], json!(true));
+                let raw = std::fs::read_to_string(dir.join("vault.remember.json")).unwrap();
+                assert!(!raw.contains("master-pw"));
+                // Next start: a new instance unlocks without the password.
+                let again = Vault::new(dir.join("vault.json"));
+                assert_eq!(again.status()["remembered"], json!(true));
+                assert_eq!(again.status()["unlocked"], json!(false));
+                again.unlock_remembered().unwrap();
+                assert_eq!(again.get("s1").unwrap()["password"], json!("pw-1"));
+                // A new master password keeps it remembered (with the new key).
+                again.change_master("master-pw", "other-pw").unwrap();
+                let third = Vault::new(dir.join("vault.json"));
+                third.unlock_remembered().unwrap();
+                assert_eq!(third.get("s1").unwrap()["password"], json!("pw-1"));
+                third.forget();
+                assert_eq!(third.status()["remembered"], json!(false));
+                assert!(Vault::new(dir.join("vault.json")).unlock_remembered().is_err());
+            }
+            Err(e) => {
+                assert!(std::env::var_os("VYTTY_EXPECT_OS_KEYSTORE").is_none(), "OS key store failed: {e}");
+                eprintln!("no OS key store here: {e}");
+                assert_eq!(v.status()["remembered"], json!(false));
+                assert!(!dir.join("vault.remember.json").exists());
+            }
+        }
+        // A vault without master password has nothing to remember.
+        v.change_master("master-pw", "").unwrap();
+        assert!(v.remember().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

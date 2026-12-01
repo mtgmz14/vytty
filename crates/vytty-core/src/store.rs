@@ -18,6 +18,8 @@ pub static DEFAULT_SETTINGS: LazyLock<Value> = LazyLock::new(|| {
         "scrollback": 20000,
         "bell": "visual",
         "copyOnSelect": true,
+        "remoteCopy": true,
+        "sftpFollow": true,
         "trimSelection": true,
         "rightClick": "paste",
         "middleClick": "paste",

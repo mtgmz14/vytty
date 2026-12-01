@@ -8,6 +8,7 @@ pub mod importers;
 pub mod logger;
 pub mod netbox;
 pub mod paths;
+pub mod remember;
 pub mod store;
 pub mod tools;
 pub mod update_verify;

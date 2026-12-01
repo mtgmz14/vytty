@@ -1,7 +1,7 @@
 {
   "name": "vytty",
   "productName": "Vytty",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Portable SSH / Telnet / Serial terminal with session manager, encrypted password vault, daily logs, Cisco / Linux syntax highlighting and imports from MobaXterm, PuTTY, SecureCRT and mRemoteNG. Rust (Tauri) backend.",
   "author": "Vytty contributors",
   "license": "MIT",

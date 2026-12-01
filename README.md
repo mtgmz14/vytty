@@ -54,6 +54,8 @@ small portable executable written in Rust: no installer, no registry, nothing un
 **Password vault**
 - Every saved session can have its own password / key passphrase
 - AES-256-GCM, key derived with scrypt from a master password that is never stored
+- **Remember on this computer**: enter the master password once; the key is then protected by Windows (DPAPI, for
+  your account on that PC) or the Linux desktop keyring, so a copied folder still asks elsewhere
 - Optional "no master password" mode for convenience (clearly labelled as obfuscation only)
 - Passwords typed at connect time can be saved to the vault with one checkbox
 - **Credentials** (like MobaXterm user credentials): named username + password pairs. A session can pick one, or with
@@ -80,9 +82,13 @@ small portable executable written in Rust: no installer, no registry, nothing un
 
 **Quality of life (MobaXterm-style)**
 - Copy on select, paste on right click, paste on middle click (all configurable; Shift+right click = menu)
+- Copy from **tmux** with the mouse (`set -g mouse on`) and from vim / neovim: OSC 52 puts their selection on the
+  clipboard; Shift+drag selects in Vytty itself
 - Confirmation before pasting multiple lines
 - **Multi-exec**: type once into every tab at the same time (per-tab opt-out)
 - SFTP side panel for the active SSH tab:
+  - **follows the terminal**: `cd` in the shell (or switch tmux panes) and the panel goes along, without typing
+    anything into the terminal (Linux servers; OSC 7 shells anywhere)
   - cached listings, so folders and tabs switch instantly; folders are prefetched when you hover them
   - **drag files out** to Explorer / the desktop to download, **drag files or whole folders in** to upload
   - big files work too: drag a 10 GB video to the desktop and let go right away - the file appears there and
@@ -238,7 +244,8 @@ Rust command (`crates/vytty-core` holds the logic, `src-tauri` the window).
 Vytty to przenośny (portable) terminal SSH / Telnet / Serial dla sieciowców i adminów Linuksa: drzewo sesji z
 folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni Cisco Catalyst / Nexus / Linux, dzienne
 pliki logów per urządzenie (`hostname#RRRR-MM-DD.log` - wszystkie sesje na to samo urządzenie danego dnia dopisują
-się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem, multi-exec, panel SFTP, snippety,
+się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, panel SFTP
+podążający za `cd` w terminalu, sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,
 bez skryptów pomocniczych, tryb „tylko powiadamiaj” dla komputerów służbowych). Import sesji z MobaXterm, PuTTY,
 SecureCRT, mRemoteNG, `~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja

@@ -9,7 +9,25 @@
     App.emit('vault');
   }
 
+  // "Remember on this computer": the OS (DPAPI on Windows, the keyring on
+  // Linux) keeps the vault key for this user, so later starts do not ask.
+  const rememberBox = (st) => {
+    if (!st.canRemember) return { node: null, checked: () => false };
+    const cb = el('input', { type: 'checkbox', checked: true });
+    const node = el('div',
+      el('label.check', cb, el('span', { text: 'Remember on this computer' })),
+      el('p.muted', { style: { fontSize: '12px', margin: '2px 0 0 24px' }, text: navigator.userAgent.includes('Windows')
+        ? 'Unlocks by itself for your Windows account on this PC. A copy of the folder on another PC still asks.'
+        : 'Unlocks by itself with your desktop keyring. Another computer still asks.' }));
+    return { node, checked: () => cb.checked };
+  };
+  async function rememberIfAsked(box) {
+    if (!box.checked()) return;
+    try { await vytty.vault.remember(); } catch (e) { toast(`Could not remember the master password: ${e.message}`, 'error', 6000); }
+  }
+
   async function vaultSetup() {
+    const remember = rememberBox(await vytty.vault.status());
     const pw1 = el('input.input', { type: 'password', autofocus: true, autocomplete: 'new-password' });
     const pw2 = el('input.input', { type: 'password', autocomplete: 'new-password' });
     const err = el('div.notice.danger.hidden');
@@ -17,10 +35,11 @@
       title: 'Set up the credential vault',
       width: 480,
       body: [
-        el('p', { text: 'Vytty stores session passwords in an encrypted vault inside its portable data folder. Choose a master password to protect it. You will enter it once each time Vytty starts.' }),
+        el('p', { text: 'Vytty stores session passwords in an encrypted vault inside its portable data folder. Choose a master password to protect it. Tick "Remember on this computer" to enter it only once.' }),
         err,
         el('label.field', el('span', { text: 'Master password' }), pw1),
         el('label.field', el('span', { text: 'Repeat master password' }), pw2),
+        remember.node,
         el('p.muted', { style: { fontSize: '12px' }, text: 'There is no way to recover a forgotten master password. The stored passwords would have to be entered again.' }),
       ],
       buttons: [
@@ -33,7 +52,7 @@
         } },
       ],
     });
-    if (res === 'master') await vytty.vault.create(pw1.value);
+    if (res === 'master') { await vytty.vault.create(pw1.value); await rememberIfAsked(remember); }
     else if (res === 'none') {
       const ok = await confirmBox('No master password', 'Passwords will be encrypted with a built-in key only. Anyone who copies the Vytty data folder can read them.\n\nYou can set a master password later in Settings → Vault & security.', { okLabel: 'Continue' });
       if (!ok) return vaultSetup();
@@ -47,17 +66,23 @@
     const st = await vytty.vault.status();
     if (!st.exists) return vaultSetup();
     if (st.mode === 'none') { await vytty.vault.unlock(''); return refreshVault(); }
+    if (st.remembered) {
+      try { await vytty.vault.unlockRemembered(); return refreshVault(); } catch (e) {
+        toast(`Saved master password not usable here (${e.message}) - enter it once more`, 'info', 6000);
+      }
+    }
+    const remember = rememberBox(st);
     const pw = el('input.input', { type: 'password', autofocus: true });
     const err = el('div.notice.danger.hidden');
     const res = await modal({
       title: 'Unlock vault',
       width: 420,
-      body: [el('p.muted', { text: `${st.count} stored credential${st.count === 1 ? '' : 's'}. Enter the master password.` }), err, el('label.field', el('span', { text: 'Master password' }), pw)],
+      body: [el('p.muted', { text: `${st.count} stored credential${st.count === 1 ? '' : 's'}. Enter the master password.` }), err, el('label.field', el('span', { text: 'Master password' }), pw), remember.node],
       buttons: [
         { label: 'Forgot…', value: 'reset', left: true },
         { label: 'Skip', value: null },
         { label: 'Unlock', value: 'ok', primary: true, validate: async () => {
-          try { await vytty.vault.unlock(pw.value); return true; } catch (e) {
+          try { await vytty.vault.unlock(pw.value); await rememberIfAsked(remember); return true; } catch (e) {
             err.textContent = e.message;
             err.classList.remove('hidden');
             pw.select();
@@ -78,6 +103,17 @@
     await vytty.vault.lock();
     await refreshVault();
     toast('Vault locked', 'info');
+  }
+
+  async function vaultRemember() {
+    try { await vytty.vault.remember(); toast('The vault unlocks automatically on this computer now', 'ok'); } catch (e) { toast(e.message, 'error'); }
+    await refreshVault();
+  }
+
+  async function vaultForget() {
+    await vytty.vault.forget();
+    await refreshVault();
+    toast('Forgotten - the master password is asked at the next start', 'info');
   }
 
   async function vaultChangeMaster() {
@@ -108,13 +144,16 @@
     await refreshVault();
   }
 
-  Object.assign(App, { vaultSetup, vaultUnlock, vaultLock, vaultChangeMaster, refreshVault });
+  Object.assign(App, { vaultSetup, vaultUnlock, vaultLock, vaultChangeMaster, vaultRemember, vaultForget, refreshVault });
   App.on('vault-click', (e) => {
     if (!App.vault.exists) return vaultSetup();
     if (!App.vault.unlocked) return vaultUnlock();
     const r = $('#statusbar').getBoundingClientRect();
-    contextMenu(r.right - 220, r.top - 110, [
+    contextMenu(r.right - 230, r.top - 140, [
       App.vault.mode === 'master' ? { label: 'Lock vault', icon: 'lock', action: vaultLock } : null,
+      App.vault.mode === 'master' && App.vault.canRemember ? (App.vault.remembered
+        ? { label: 'Forget on this computer', icon: 'key', action: vaultForget }
+        : { label: 'Remember on this computer', icon: 'key', action: vaultRemember }) : null,
       { label: App.vault.mode === 'master' ? 'Change master password…' : 'Set master password…', icon: 'key', action: vaultChangeMaster },
       { label: 'Vault settings…', icon: 'settings', action: () => App.emit('open-settings', 'Vault & security') },
     ]);

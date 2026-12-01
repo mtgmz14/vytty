@@ -26,6 +26,38 @@
     return t.sftp;
   };
   const isVisible = () => $('#panel-sftp').classList.contains('active');
+  const following = () => App.settings.sftpFollow !== false;
+
+  // ------------------------------------------------ follow the terminal
+  // The panel moves along when the user changes folders in the terminal
+  // (cd, a tmux pane, a nested shell). The folder comes from OSC 7 when the
+  // shell reports it, else Vytty asks the server on a side channel (nothing
+  // is typed into the terminal). Browsing in the panel is left alone until
+  // the terminal's folder changes again.
+  async function terminalCwd(t) {
+    if (t.cwdHint) return t.cwdHint;
+    if (t.cwdUnsupported >= 3) return null;
+    const p = await vytty.sftp.terminalCwd(t.connId).catch(() => null);
+    t.cwdUnsupported = p ? 0 : (t.cwdUnsupported || 0) + 1;
+    return p;
+  }
+
+  async function follow(t, fromEnter = false) {
+    if (!following() || !usable(t) || t !== App.active || !isVisible()) return;
+    if (fromEnter && t.cwdUnsupported >= 3 && !t.cwdHint) t.cwdUnsupported = 2; // one more try after a command
+    const p = await terminalCwd(t);
+    const st = stateOf(t);
+    if (!p || p === st.lastTerminalCwd) return;
+    st.lastTerminalCwd = p;
+    if (p !== st.cwd && t === App.active && isVisible()) open(p);
+  }
+
+  let enterTimers = [];
+  function followSoon(t) {
+    enterTimers.forEach(clearTimeout);
+    // A cd answers at once; give slower links and commands a second look.
+    enterTimers = [350, 1500].map((ms) => setTimeout(() => follow(t, true), ms));
+  }
 
   // ------------------------------------------------------------ loading
   function fetchDir(t, dir) {
@@ -53,6 +85,10 @@
     tab = t;
     const st = stateOf(t);
     try {
+      if (!dir && !st.cwd && following()) {
+        dir = await terminalCwd(t);
+        if (dir) st.lastTerminalCwd = dir;
+      }
       if (!dir) dir = st.cwd || await vytty.sftp.op(t.connId, 'realpath', { path: '.' });
     } catch (e) { toast(`SFTP: ${e.message}`, 'error'); return; }
     if (st.cwd !== dir) { st.selected.clear(); st.anchor = null; }
@@ -404,12 +440,21 @@
     });
     const b = (ic, title, fn) => el('button.icon-btn', { title, on: { click: fn } }, icon(ic, 15));
     refreshBtn = b('refresh', 'Refresh (F5)', () => tab && tab.sftp && open(tab.sftp.cwd, { force: true }));
+    const followBtn = b('terminal', 'Follow the terminal folder', async () => {
+      App.settings.sftpFollow = !following();
+      followBtn.classList.toggle('on', following());
+      await App.saveSettings();
+      if (following() && App.active && App.active.sftp) { App.active.sftp.lastTerminalCwd = null; follow(App.active); }
+    });
+    followBtn.classList.toggle('on', following());
+    App.on('settings', () => followBtn.classList.toggle('on', following()));
     listEl = el('div.panel-scroll.sftp-list');
     panel.append(
       el('div.panel-head',
         b('up', 'Parent directory (Backspace)', () => tab && tab.sftp && open(parent(tab.sftp.cwd))),
         b('home', 'Home directory', () => { if (usable(App.active)) { stateOf(App.active).cwd = null; open(); } }),
         refreshBtn,
+        followBtn,
         el('span', { style: { flex: 1 } }),
         b('upload', 'Upload files…', async () => upload(await vytty.sftp.pickUpload(false))),
         b('folderPlus', 'New folder', mkdir)),
@@ -428,10 +473,22 @@
       const prev = lastState.get(t);
       lastState.set(t, t.state);
       if (prev === t.state) return;
-      if (t.state !== 'connected' && t.sftp) { t.sftp.cache.clear(); }
+      if (t.state !== 'connected') {
+        if (t.sftp) { t.sftp.cache.clear(); t.sftp.lastTerminalCwd = null; }
+        t.cwdHint = null;
+        t.cwdUnsupported = 0;
+      }
       if (t === App.active && isVisible()) open();
     });
-    App.on('panel-shown', (name) => { if (name === 'sftp') open(); });
+    App.on('panel-shown', (name) => { if (name === 'sftp') { open(); if (App.active) follow(App.active); } });
+    App.on('terminal-enter', (t) => { if (t === App.active) followSoon(t); });
+    App.on('terminal-cwd', (t) => follow(t));
+    App.on('tab-changed', () => { if (App.active) follow(App.active); });
+    // tmux pane / window switches do not involve Enter: look every few seconds.
+    setInterval(() => {
+      const t = App.active;
+      if (t && !t.cwdHint && !(t.cwdUnsupported >= 3) && document.hasFocus()) follow(t);
+    }, 3000);
     App.on('sftp-upload', (t, files) => upload(files, t));
     render();
   }

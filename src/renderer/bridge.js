@@ -130,6 +130,9 @@
       unlock: (pw) => call('vault:unlock', pw),
       lock: () => call('vault:lock'),
       reset: () => call('vault:reset'),
+      remember: () => call('vault:remember'),
+      forget: () => call('vault:forget'),
+      unlockRemembered: () => call('vault:unlockRemembered'),
       get: (id) => call('vault:get', id),
       set: (id, secret) => call('vault:set', id, secret),
       remove: (id) => call('vault:remove', id),
@@ -147,6 +150,7 @@
     serialList: () => call('serial:list'),
     sftp: {
       op: (id, op, args) => call('sftp', id, op, args),
+      terminalCwd: (id) => call('sftp:terminalCwd', id),
       download: (id, remote, name) => call('sftp:download', id, remote, name),
       pickUpload: (folders) => call('sftp:uploadPick', !!folders),
       downloadTo: (id, items) => call('sftp:downloadTo', id, items),

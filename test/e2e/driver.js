@@ -100,8 +100,18 @@
     const [pa, pb] = document.querySelectorAll('.modal input[type=password]');
     pa.value = 'master-pw-1';
     pb.value = 'master-pw-1';
+    checkAlignment('vault setup');
+    await shot('00-vault-setup');
     document.querySelector('.modal .btn.primary').click();
     await until(() => App.vault.unlocked && App.vault.mode === 'master', 'an unlocked vault');
+    if (E.platform === 'win32') {
+      // "Remember on this computer" (ticked by default): DPAPI keeps the key.
+      await until(() => App.vault.remembered, 'the remembered master password');
+      await vytty.vault.lock();
+      await vytty.vault.unlockRemembered();
+      await App.refreshVault();
+      ok(App.vault.unlocked && App.vault.remembered, 'unlocked with the remembered key');
+    }
 
     step = 'sessions';
     App.tree.folders.push({ id: 'f1', name: 'Lab', parentId: null });
@@ -142,6 +152,16 @@
     eq((await vytty.vault.get('s-ssh')).password, 'e2e-pass', 'password saved in the vault');
     App.active.send('show ver\r');
     await until(() => termHas('show ver'), 'the echo');
+    step = 'copy from tmux (OSC 52) and the shell folder (OSC 7)';
+    // A long selection arrives split over two packets, through the highlighter.
+    const copied = `tmux-copy ${'10.0.0.1 up '.repeat(60)}ąę`;
+    const seq = `\x1b]52;c;${btoa(String.fromCharCode(...new TextEncoder().encode(copied)))}\x07`;
+    App.active.receive(seq.slice(0, 300));
+    App.active.receive(seq.slice(300));
+    await until(async () => (await vytty.clipboard.read()) === copied, 'the text on the clipboard', 5000);
+    App.active.receive('\x1b]52;c;?\x07'); // a read request is ignored
+    App.active.receive('\x1b]7;file://e2e-sw1/var/log/my%20dir\x07');
+    await until(() => App.active.cwdHint === '/var/log/my dir', 'the folder reported by the shell');
     await wait(300);
     checkAlignment('ssh tab + status bar');
     await shot('03-ssh');

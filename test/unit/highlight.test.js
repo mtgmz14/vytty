@@ -42,3 +42,12 @@ test('custom rules run first and bad regexes are ignored', () => {
   const out = H.colorize('VLAN100 is up', 'none', [{ pattern: 'VLAN\\d+', style: 'bold magenta' }, { pattern: '(', style: 'red' }]);
   assert.match(out, /\x1b\[1;35mVLAN100\x1b\[0m/);
 });
+
+test('a long OSC string (tmux copy, window title) split over packets is never painted', () => {
+  const hl = new H.Highlighter('cisco-ios', []);
+  const got = [];
+  const osc = `\x1b]2;${'sw1 10.0.0.1 down up '.repeat(40)}\x07`;
+  hl.process(osc.slice(0, 400), (t) => got.push(t));
+  hl.process(osc.slice(400), (t) => got.push(t));
+  assert.strictEqual(got.join(''), osc);
+});

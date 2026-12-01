@@ -154,6 +154,40 @@ async fn openssh_key_shell_sftp_and_forward() {
     mgr.write("c1", "echo vytty-$((6*7))-interop\n");
     until("shell output", || rec.text("c1").contains("vytty-42-interop")).await;
 
+    // SFTP follows the terminal: the folder of the shell, then of a tmux pane.
+    let work = dir.join("cwd-a");
+    let pane = dir.join("cwd-b");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&pane).unwrap();
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap().to_string_lossy().to_string();
+    mgr.write("c1", &format!("cd '{}'\n", work.display()));
+    let mut last = None;
+    for _ in 0..50 {
+        last = mgr.terminal_cwd("c1").await.unwrap();
+        if last.as_deref() == Some(canon(&work).as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(last.as_deref(), Some(canon(&work).as_str()), "shell folder");
+    if Command::new("tmux").arg("-V").output().is_ok() {
+        mgr.write("c1", "tmux -f /dev/null new-session -s vytty-test\n");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        mgr.write("c1", &format!("cd '{}'\n", pane.display()));
+        for _ in 0..50 {
+            last = mgr.terminal_cwd("c1").await.unwrap();
+            if last.as_deref() == Some(canon(&pane).as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(last.as_deref(), Some(canon(&pane).as_str()), "tmux pane folder");
+        mgr.write("c1", "exit\n");
+        let _ = Command::new("tmux").args(["kill-session", "-t", "vytty-test"]).output();
+    } else {
+        eprintln!("tmux not installed - tmux part skipped");
+    }
+
     // SFTP: upload, list, download, remove.
     let local = dir.join("up.bin");
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.12.0 - 2026-12-01
+
+**Vault: enter the master password once**
+- "Remember on this computer" (ticked by default in the unlock and setup dialogs): later starts unlock the vault
+  without asking. The vault key - never the password - is protected by the system for the signed-in user: DPAPI on
+  Windows (the protected key sits next to `vault.json`, so a copy of the portable folder on another PC or for another
+  Windows account still asks, and deleting the folder leaves nothing behind), the desktop keyring (GNOME Keyring,
+  KWallet) on Linux.
+- "Forget on this computer" in the vault menu (status bar) and in Settings → Vault & security. Changing the master
+  password keeps it remembered; a new or reset vault forgets it.
+
+**Copying from tmux**
+- Programs on the server can now put text on the clipboard (OSC 52). With tmux `set -g mouse on` a mouse selection
+  belongs to tmux, not to the terminal, so nothing could be copied; now what tmux copies lands on the Windows / Linux
+  clipboard (also vim / neovim yanks with an OSC 52 clipboard). Requests to read the clipboard are never answered.
+  Switch it off in Settings → Mouse & clipboard. Holding Shift still selects in Vytty instead of in tmux.
+- Long escape sequences split over several packets (a large tmux copy, long window titles) are no longer coloured by
+  the syntax highlighting, which could break them.
+
+**SFTP follows the terminal**
+- The SFTP panel moves along when you change folders in the terminal: `cd`, the active tmux pane, a nested shell.
+  Vytty asks the server on a separate channel (nothing is typed into the terminal); shells that report their folder
+  (OSC 7) are followed directly. Browsing in the panel is left alone until the terminal's folder changes again.
+  Toggle it with the terminal button in the SFTP toolbar. Works on Linux servers (it reads `/proc`); elsewhere the
+  panel behaves as before.
+
 ## 0.11.0 - 2026-11-26
 
 **Rewritten in Rust**

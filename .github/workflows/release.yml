@@ -50,7 +50,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev xvfb xauth imagemagick openssh-server
+            libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev xvfb xauth imagemagick openssh-server tmux
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - name: UI and release tooling tests
@@ -172,6 +172,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - run: node scripts/build-ui.js
+      - name: Core tests on Windows (DPAPI "remember on this computer", paths, updater)
+        run: cargo test -p vytty-core --lib --locked
+        env:
+          VYTTY_EXPECT_OS_KEYSTORE: "1"
       - run: cargo build -p vytty --locked
       - name: End-to-end test
         run: node test/e2e/run.js
