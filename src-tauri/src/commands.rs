@@ -138,7 +138,10 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         "vault:create" => st.vault.create(&a_s(0))?,
         "vault:unlock" => st.vault.unlock(&a_s(0))?,
         "vault:lock" => st.vault.lock(),
-        "vault:reset" => st.vault.reset(),
+        "vault:reset" => {
+            let v = st.vault.clone();
+            tokio::task::spawn_blocking(move || v.reset()).await?
+        }
         "vault:get" => Value::Object(st.vault.get(&a_s(0))?),
         "vault:set" => {
             st.vault.set(&a_s(0), &obj(a(1)))?;
@@ -148,7 +151,24 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             st.vault.remove(&a_s(0))?;
             Value::Null
         }
-        "vault:change" => st.vault.change_master(&a_s(0), &a_s(1))?,
+        "vault:change" => {
+            let v = st.vault.clone();
+            let (old, new) = (a_s(0), a_s(1));
+            tokio::task::spawn_blocking(move || v.change_master(&old, &new)).await??
+        }
+        // The OS key store (DPAPI / Secret Service) may block for a moment.
+        "vault:remember" => {
+            let v = st.vault.clone();
+            tokio::task::spawn_blocking(move || v.remember()).await??
+        }
+        "vault:forget" => {
+            let v = st.vault.clone();
+            tokio::task::spawn_blocking(move || v.forget()).await?
+        }
+        "vault:unlockRemembered" => {
+            let v = st.vault.clone();
+            tokio::task::spawn_blocking(move || v.unlock_remembered()).await??
+        }
 
         // ---------------------------------------------------- connections
         "conn:open" => {
@@ -176,6 +196,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
 
         // ----------------------------------------------------------- SFTP
         "sftp" => st.mgr.sftp_op(&a_s(0), &a_s(1), &a(2)).await?,
+        "sftp:terminalCwd" => json!(st.mgr.terminal_cwd(&a_s(0)).await.ok().flatten()),
         "sftp:download" => {
             let o = Opts { file_name: Some(a_s(2)), ..Default::default() };
             let Some(file) = dialogs::save_file(window, o).await else { return Ok(Value::Null) };

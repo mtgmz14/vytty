@@ -72,6 +72,29 @@
         this.term.unicode.activeVersion = '11';
       } catch { /* ignore */ }
       this.term.open(this.wrap);
+      // OSC 52: programs on the server (tmux, vim, nvim) put text on the
+      // clipboard - with tmux "mouse on" this is how a mouse selection is
+      // copied. Reading the clipboard ("?") is never answered.
+      this.term.parser.registerOscHandler(52, (data) => {
+        const i = data.indexOf(';');
+        const payload = i < 0 ? '' : data.slice(i + 1);
+        if (!payload || payload === '?' || App.settings.remoteCopy === false || payload.length > 8 * 1024 * 1024) return true;
+        try {
+          const bin = atob(payload.replace(/\s+/g, ''));
+          const text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+          if (text) { vytty.clipboard.write(text); toast('Copied', 'ok', 900); }
+        } catch { /* not base64 */ }
+        return true;
+      });
+      // OSC 7 (file://host/path): the shell reports its folder; SFTP follows it.
+      this.term.parser.registerOscHandler(7, (data) => {
+        const m = /^file:\/\/[^/]*(\/.*)$/.exec(data);
+        if (m) {
+          try { this.cwdHint = decodeURIComponent(m[1]); } catch { this.cwdHint = m[1]; }
+          App.emit('terminal-cwd', this, this.cwdHint);
+        }
+        return true;
+      });
       this.hl = new VyttyHighlight.Highlighter(this.hlProfile, App.settings.highlight.customRules);
 
       this.term.onData((d) => this.input(d));
@@ -234,6 +257,7 @@
 
     input(data) {
       if (this.state !== 'connected') return;
+      if (data.includes('\r')) App.emit('terminal-enter', this);
       if (App.multiExec && this.broadcast) {
         for (const t of App.tabs) if (t.broadcast) t.send(data);
       } else {

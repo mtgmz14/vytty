@@ -30,6 +30,32 @@ pub async fn session(conn: &Arc<Conn>) -> Result<Arc<SftpSession>> {
     Ok(sftp)
 }
 
+/// Runs in `/bin/sh` on the server (no single quotes inside). The exec
+/// channel and the terminal's shell are both children of the same sshd
+/// process, so the shell is the sibling whose stdin is a terminal. Its folder
+/// is taken, in this order, from tmux (the active pane, when a tmux client
+/// runs on that terminal), the terminal's foreground process (a nested shell)
+/// and the shell itself. Output: "VYTTYCWD:<path>" (shell rc files may print
+/// other lines before it).
+pub const CWD_SCRIPT: &str = r##"P=$PPID
+for c in $(cat /proc/$P/task/*/children 2>/dev/null; pgrep -P $P 2>/dev/null); do
+  t=$(readlink /proc/$c/fd/0 2>/dev/null)
+  case "$t" in /dev/pts/*|/dev/tty*) ;; *) continue ;; esac
+  d=""
+  if command -v tmux >/dev/null 2>&1; then d=$(tmux display-message -p -c "$t" "#{pane_current_path}" 2>/dev/null); fi
+  if [ -z "$d" ]; then s=$(cat /proc/$c/stat 2>/dev/null); s=${s##*) }; set -- $s; [ -n "$6" ] && d=$(readlink /proc/$6/cwd 2>/dev/null); fi
+  [ -z "$d" ] && d=$(readlink /proc/$c/cwd 2>/dev/null)
+  echo "VYTTYCWD:$d"
+  exit 0
+done
+echo VYTTYCWD:"##;
+
+pub fn parse_cwd(out: &str) -> Option<String> {
+    let line = out.lines().rev().find_map(|l| l.trim_end_matches('\r').strip_prefix("VYTTYCWD:"))?;
+    let p = line.trim_end();
+    p.starts_with('/').then(|| p.to_string())
+}
+
 fn join(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
@@ -215,6 +241,35 @@ fn remove_tree<'a>(sftp: &'a SftpSession, path: String, is_dir: bool) -> futures
 
 impl Manager {
     /// The `sftp` channel of the window: one operation on connection `id`.
+    /// The folder the user is in, in the terminal of connection `id` (for
+    /// "SFTP follows the terminal"). Asked on a separate exec channel, so
+    /// nothing shows up in the terminal; see [`CWD_SCRIPT`]. None when the
+    /// server cannot tell (not Linux, no /proc, exec not allowed...).
+    pub async fn terminal_cwd(self: &Arc<Self>, id: &str) -> Result<Option<String>> {
+        let conn = self.get(id).ok_or_else(|| anyhow!("Not connected"))?;
+        let client = conn.ssh.lock().unwrap().clone().ok_or_else(|| anyhow!("Not an SSH connection"))?;
+        let run = async {
+            let mut ch = client.handle.channel_open_session().await?;
+            ch.exec(true, format!("exec /bin/sh -c '{CWD_SCRIPT}'")).await?;
+            let mut out = Vec::new();
+            while let Some(m) = ch.wait().await {
+                match m {
+                    russh::ChannelMsg::Data { data } => {
+                        out.extend_from_slice(&data);
+                        if out.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    russh::ChannelMsg::Close | russh::ChannelMsg::Eof => break,
+                    _ => {}
+                }
+            }
+            let _ = ch.close().await;
+            anyhow::Ok(parse_cwd(&String::from_utf8_lossy(&out)))
+        };
+        tokio::time::timeout(Duration::from_secs(5), run).await.map_err(|_| anyhow!("timed out"))?
+    }
+
     pub async fn sftp_op(self: &Arc<Self>, id: &str, op: &str, args: &Value) -> Result<Value> {
         let conn = self.get(id).ok_or_else(|| anyhow!("SFTP is available for connected SSH sessions only"))?;
         let sftp = session(&conn).await?;

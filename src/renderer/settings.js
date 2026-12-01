@@ -252,6 +252,7 @@
       el('h3', { text: 'Mouse & clipboard' }),
       check('copyOnSelect', 'Copy selected text to the clipboard automatically'),
       check('trimSelection', 'Trim trailing spaces from copied lines'),
+      check('remoteCopy', 'Let programs on the server copy to the clipboard', 'tmux, vim and others (OSC 52). With tmux "set -g mouse on", select with the mouse and it is copied; or hold Shift to select in Vytty instead of tmux.'),
       field('Right click', select('rightClick', [['paste', 'Paste clipboard'], ['menu', 'Show context menu'], ['none', 'Do nothing']]), 'Shift + right click always opens the context menu'),
       field('Middle click', select('middleClick', [['paste', 'Paste clipboard'], ['none', 'Do nothing']])),
       check('confirmMultilinePaste', 'Ask before pasting multiple lines'),
@@ -336,11 +337,15 @@
       const info = el('div.kv',
         el('span.k', { text: 'Status' }), el('span.v', { text: !st.exists ? 'Not set up' : st.unlocked ? 'Unlocked' : 'Locked' }),
         el('span.k', { text: 'Protection' }), el('span.v', { text: st.mode === 'master' ? 'Master password (AES-256-GCM, scrypt)' : st.mode === 'none' ? 'No master password (obfuscated only)' : '-' }),
-        el('span.k', { text: 'Stored credentials' }), el('span.v', { text: String(st.count ?? '-') }));
+        el('span.k', { text: 'Stored credentials' }), el('span.v', { text: String(st.count ?? '-') }),
+        st.mode === 'master' ? el('span.k', { text: 'On this computer' }) : null,
+        st.mode === 'master' ? el('span.v', { text: st.remembered ? 'Remembered - unlocks at start' : 'Asks at every start' }) : null);
       box.append(info, el('div', { style: { display: 'flex', gap: '8px', marginTop: '14px', flexWrap: 'wrap' } },
         st.unlocked && st.mode === 'master' ? el('button.btn', { type: 'button', on: { click: async () => { await App.vaultLock(); rerender(); } } }, icon('lock', 14), 'Lock now') : null,
         !st.unlocked && st.exists ? el('button.btn', { type: 'button', on: { click: async () => { await App.vaultUnlock(); rerender(); } } }, icon('unlock', 14), 'Unlock') : null,
         st.unlocked ? el('button.btn', { type: 'button', on: { click: async () => { await App.vaultChangeMaster(); rerender(); } } }, icon('key', 14), st.mode === 'master' ? 'Change master password' : 'Set a master password') : null,
+        st.mode === 'master' && st.canRemember && st.remembered ? el('button.btn', { type: 'button', on: { click: async () => { await App.vaultForget(); rerender(); } } }, icon('key', 14), 'Forget on this computer') : null,
+        st.mode === 'master' && st.canRemember && !st.remembered && st.unlocked ? el('button.btn', { type: 'button', on: { click: async () => { await App.vaultRemember(); rerender(); } } }, icon('key', 14), 'Remember on this computer') : null,
         !st.exists ? el('button.btn.primary', { type: 'button', on: { click: async () => { await App.vaultSetup(); rerender(); } } }, 'Set up vault') : null));
       return [el('h3', { text: 'Vault & security' }),
         st.mode === 'none' ? el('div.notice', { text: 'Passwords are encrypted with a built-in key. Anyone with the data folder can decrypt them. Set a master password for real protection.' }) : null,
