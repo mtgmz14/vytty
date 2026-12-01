@@ -34,17 +34,19 @@
   // shell reports it, else Vytty asks the server on a side channel (nothing
   // is typed into the terminal). Browsing in the panel is left alone until
   // the terminal's folder changes again.
+  // Only where SFTP works (a Linux / Unix server) and not on network gear: a
+  // router would log the probe as a failed command (TACACS accounting).
+  const probeable = (t) => !String(t.hlProfile || '').startsWith('cisco') && t.sftp && t.sftp.cache.size > 0;
   async function terminalCwd(t) {
     if (t.cwdHint) return t.cwdHint;
-    if (t.cwdUnsupported >= 3) return null;
+    if (t.cwdUnsupported >= 3 || !probeable(t)) return null;
     const p = await vytty.sftp.terminalCwd(t.connId).catch(() => null);
     t.cwdUnsupported = p ? 0 : (t.cwdUnsupported || 0) + 1;
     return p;
   }
 
-  async function follow(t, fromEnter = false) {
+  async function follow(t) {
     if (!following() || !usable(t) || t !== App.active || !isVisible()) return;
-    if (fromEnter && t.cwdUnsupported >= 3 && !t.cwdHint) t.cwdUnsupported = 2; // one more try after a command
     const p = await terminalCwd(t);
     const st = stateOf(t);
     if (!p || p === st.lastTerminalCwd) return;
@@ -56,7 +58,7 @@
   function followSoon(t) {
     enterTimers.forEach(clearTimeout);
     // A cd answers at once; give slower links and commands a second look.
-    enterTimers = [350, 1500].map((ms) => setTimeout(() => follow(t, true), ms));
+    enterTimers = [350, 1500].map((ms) => setTimeout(() => follow(t), ms));
   }
 
   // ------------------------------------------------------------ loading
@@ -85,10 +87,6 @@
     tab = t;
     const st = stateOf(t);
     try {
-      if (!dir && !st.cwd && following()) {
-        dir = await terminalCwd(t);
-        if (dir) st.lastTerminalCwd = dir;
-      }
       if (!dir) dir = st.cwd || await vytty.sftp.op(t.connId, 'realpath', { path: '.' });
     } catch (e) { toast(`SFTP: ${e.message}`, 'error'); return; }
     if (st.cwd !== dir) { st.selected.clear(); st.anchor = null; }
@@ -98,8 +96,10 @@
     if (cached && !force && Date.now() - cached.ts < CACHE_FRESH_MS) return;
     setBusy(true);
     try {
+      const first = st.cache.size === 0;
       await fetchDir(t, dir);
       if (tab === t && st.cwd === dir) render();
+      if (first) follow(t); // SFTP works: from now on the panel can follow the terminal
     } catch (e) {
       if (tab === t && st.cwd === dir) {
         toast(`SFTP: ${e.message}`, 'error');

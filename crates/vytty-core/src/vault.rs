@@ -112,9 +112,16 @@ impl Vault {
         if d.mode != "master" {
             bail!("The vault has no master password");
         }
-        self.forget_inner();
+        // The old entry goes only once the new one is in place.
+        let old: Option<remember::Stored> = read_json(&self.remember_file).and_then(|v| serde_json::from_value(v).ok());
         let st = remember::protect(&d.salt, key)?;
-        write_json(&self.remember_file, &serde_json::to_value(st)?)?;
+        if let Err(e) = write_json(&self.remember_file, &serde_json::to_value(&st)?) {
+            remember::forget(&st);
+            return Err(e.into());
+        }
+        if let Some(old) = old.filter(|o| o.id != st.id || o.blob != st.blob) {
+            remember::forget(&old);
+        }
         Ok(())
     }
 
