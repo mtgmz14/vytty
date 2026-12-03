@@ -18,7 +18,7 @@ process.stdout.write(`${body}
 
 | File | |
 | --- | --- |
-| \`Vytty-${version}-portable.exe\` | Windows: the program itself, one file (keeps its data in \`VyttyData\` next to it) |
+| \`Vytty-${version}-portable.exe\` | Windows: the program itself, one file (keeps its data in \`Documents\\Vytty\`) |
 | \`Vytty-${version}.AppImage\` | Linux |
 | \`SHA256SUMS.txt\` / \`.sig\` | checksums, signed for the in-app updater |
 

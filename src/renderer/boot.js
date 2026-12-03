@@ -33,7 +33,7 @@
       title: 'Set up the credential vault',
       width: 480,
       body: [
-        el('p', { text: 'Vytty stores session passwords in an encrypted vault inside its portable data folder. Choose a master password to protect it. Tick "Remember on this computer" to enter it only once.' }),
+        el('p', { text: 'Vytty stores session passwords in an encrypted vault in its data folder. Choose a master password to protect it. Tick "Remember on this computer" to enter it only once.' }),
         err,
         el('label.field', el('span', { text: 'Master password' }), pw1),
         el('label.field', el('span', { text: 'Repeat master password' }), pw2),

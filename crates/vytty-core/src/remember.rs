@@ -2,7 +2,7 @@
 //! password itself) protected by the operating system for the signed-in user.
 //!
 //! - Windows: DPAPI (CryptProtectData, current user). The protected blob sits
-//!   next to vault.json, so a copied portable folder does not unlock on another
+//!   next to vault.json, so a copied data folder does not unlock on another
 //!   computer or for another Windows account, and deleting the folder leaves
 //!   nothing behind.
 //! - Linux: the Secret Service (GNOME Keyring, KWallet), unlocked with the
