@@ -105,8 +105,8 @@
       });
       this.term.onBell(() => {
         const b = App.settings.bell;
-        if (b === 'sound') beep();
-        if (b === 'visual' || b === 'sound') {
+        if (b === 'sound' || b === 'both') beep();
+        if (b === 'visual' || b === 'both') {
           this.wrap.classList.remove('bell');
           void this.wrap.offsetWidth;
           this.wrap.classList.add('bell');
@@ -382,9 +382,10 @@
       if (this.disposed || this.closing) return;
       if (this.state === 'connected' && App.settings.confirmCloseConnected && !skipConfirm) {
         this.closing = true;
-        const ok = await confirmBox('Close tab', `"${this.title}" is still connected. Disconnect and close?`, { okLabel: 'Close' });
+        const r = await confirmBox('Close tab', `"${this.title}" is still connected. Disconnect and close?`, { okLabel: 'Close', checkbox: { label: 'Do not ask again' } });
         this.closing = false;
-        if (!ok || this.disposed) return;
+        if (!r.ok || this.disposed) return;
+        if (r.checked) { App.settings.confirmCloseConnected = false; App.saveSettings(); }
       }
       this.disposed = true;
       if (this.connId) { byConn.delete(this.connId); vytty.conn.close(this.connId).catch(() => {}); }

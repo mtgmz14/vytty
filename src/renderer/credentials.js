@@ -30,7 +30,7 @@
     const isNew = !cred;
     let current = '';
     if (!isNew) { try { current = (await vytty.vault.get(`cred:${cred.id}`)).password || ''; } catch { /* ignore */ } }
-    const name = el('input.input', { type: 'text', value: cred ? cred.name : (defaults.name || ''), placeholder: 'e.g. Cisco admin', autofocus: true });
+    const name = el('input.input', { type: 'text', value: cred ? cred.name : (defaults.name || ''), placeholder: 'e.g. admin', autofocus: true });
     const username = el('input.input', { type: 'text', value: cred ? cred.username : (defaults.username || ''), placeholder: 'admin', spellcheck: false });
     const password = el('input.input', { type: 'password', value: current, autocomplete: 'new-password' });
     const show = el('button.icon-btn', { type: 'button', title: 'Show / hide', on: { click: () => { password.type = password.type === 'password' ? 'text' : 'password'; } } }, icon('key', 14));

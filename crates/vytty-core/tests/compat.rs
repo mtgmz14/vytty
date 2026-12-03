@@ -188,7 +188,7 @@ fn export_tree() -> Value {
     json!({
         "folders": [{"id": "f1", "name": "DC", "parentId": null}, {"id": "f2", "name": "Core 1", "parentId": "f1"}],
         "sessions": [
-            {"id": "j", "name": "bastion", "protocol": "ssh", "host": "bastion.example.com", "port": 2222, "username": "jump", "folderId": null},
+            {"id": "j", "name": "bastion", "protocol": "ssh", "host": "bastion.example.com", "port": 2222, "username": "jump", "folderId": null, "baudRate": 9600, "serialPath": "COM1"},
             {"id": "s1", "name": "core sw01", "protocol": "ssh", "host": "10.0.0.1", "port": 22, "username": "admin", "folderId": "f2", "jumpId": "j", "highlight": "cisco-nxos",
              "keyPath": "C:\\Users\\me\\.ssh\\id ed", "forwards": [{"type": "L", "listenPort": 8443, "destHost": "10.0.0.1", "destPort": 443}, {"type": "D", "listenPort": 1080}], "legacyAlgorithms": true},
             {"id": "s2", "name": "=cmd", "protocol": "telnet", "host": "10.0.0.2", "port": 23, "folderId": "f1", "notes": "line1, \"quoted\"", "highlight": "cisco-ios"},
@@ -218,6 +218,10 @@ fn csv_export_escapes_and_reimports() {
     assert!(csv.contains("'=cmd"));
     assert!(csv.contains("\"line1, \"\"quoted\"\"\""));
     assert!(csv.contains("core sw01,DC/Core 1,ssh,10.0.0.1,22,admin"));
+    // Serial columns only for serial sessions (an SSH session saved with a
+    // leftover baud rate exports without it), host / port not for serial.
+    assert!(csv.contains("bastion,,ssh,bastion.example.com,2222,jump,,,,"), "{csv}");
+    assert!(csv.contains("console,,serial,,,,,COM3,9600"), "{csv}");
     let back = parse_import("csv", csv.as_bytes(), None).unwrap();
     assert_eq!(sessions(&back).len(), 4);
 }

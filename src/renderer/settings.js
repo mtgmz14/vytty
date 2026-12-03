@@ -1,9 +1,13 @@
 'use strict';
 // Settings dialog. Changes apply live and are saved immediately.
 (() => {
-  const { el, icon, modal, confirmBox, inputBox, toast, uid, debounce } = UI;
+  const { el, help, icon, modal, confirmBox, inputBox, toast, uid, debounce } = UI;
 
   const SAMPLE = [
+    'root@srv01:~# systemctl status nginx',
+    '     Active: active (running) since 2026-09-26 09:00:00 UTC; 14min ago',
+    '[  OK  ] Started nginx.service   [FAILED] Failed to start backup.service',
+    '/dev/sda1        50G   46G  4.0G  92% /',
     'core-sw01#show ip interface brief',
     'Interface              IP-Address      OK? Method Status                Protocol',
     'GigabitEthernet1/0/1   10.10.0.1       YES manual up                    up',
@@ -17,10 +21,6 @@
     'Eth1/1        uplink        connected 1       full    10G     10Gbase-SR',
     'Eth1/2        --            sfpAbsent 1       auto    auto    --',
     'vPC Peer-link status: peer adjacency formed ok',
-    'root@srv01:~# systemctl status nginx',
-    '     Active: active (running) since 2026-09-26 09:00:00 UTC; 14min ago',
-    '[  OK  ] Started nginx.service   [FAILED] Failed to start backup.service',
-    '/dev/sda1        50G   46G  4.0G  92% /',
   ].join('\n');
 
   // Render ANSI SGR text as HTML using the current theme's palette.
@@ -195,12 +195,12 @@
     };
     const get = (path) => path.split('.').reduce((o, k) => (o ? o[k] : undefined), s);
 
-    // Hints show on hover only: no descriptions next to the controls.
-    const field = (label, control, hint) => el('label.field', hint ? { title: hint } : {}, el('span', { text: label }), control);
+    // Hints sit behind a "?" next to the label: no descriptions next to the controls.
+    const field = (label, control, hint) => el('label.field', el('span', label, hint ? help(hint) : null), control);
     const check = (path, label, hint) => {
       const cb = el('input', { type: 'checkbox', checked: !!get(path) });
       cb.addEventListener('change', () => set(path, cb.checked));
-      return el('label.check', hint ? { title: hint } : {}, cb, el('span', { text: label }));
+      return el('label.check', cb, el('span', { text: label }), hint ? help(hint) : null);
     };
     const select = (path, options, cast = String) => {
       const sel = el('select.input', options.map(([v, l]) => el('option', { value: String(v), text: l })));
@@ -256,9 +256,9 @@
       check('confirmMultilinePaste', 'Ask before pasting multiple lines'),
       field('Word separators (double-click selection)', text('wordSeparator')),
       el('h4', { text: 'Behaviour' }),
-      field('Bell', select('bell', [['visual', 'Flash the terminal'], ['sound', 'Beep + flash'], ['none', 'Ignore']])),
+      field('Bell', select('bell', [['none', 'Off'], ['visual', 'Flash'], ['sound', 'Sound'], ['both', 'Sound and flash']]), 'What happens when a program rings the bell - for example Backspace on an empty line.'),
       check('reconnectKey', 'Press R in a disconnected tab to reconnect'),
-      check('confirmCloseConnected', 'Confirm before closing a connected tab'),
+      check('confirmCloseConnected', 'Ask before closing a connected session', 'Closing a tab or quitting Vytty while sessions are connected. "Do not ask again" in that question turns this off.'),
     ];
 
     // ----------------------------------------------------- highlighting

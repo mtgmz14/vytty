@@ -4,7 +4,7 @@
 // settings.folderSync; the Rust side runs each one on its own background
 // connection and reports its state.
 (() => {
-  const { el, $, icon, modal, confirmBox, contextMenu, toast, uid } = UI;
+  const { el, $, icon, help, modal, confirmBox, contextMenu, toast, uid } = UI;
   const DEFAULT_EXCLUDE = '.git; node_modules; __pycache__; .venv; *.swp; *~';
   const states = new Map(); // job id -> last state from the backend
 
@@ -68,9 +68,9 @@
       body: [
         err,
         el('label.field', el('span', { text: 'SSH session' }), session),
-        el('label.field', { title: '~ is your home folder on the server.' }, el('span', { text: 'Folder on the server' }), remote),
+        el('label.field', el('span', 'Folder on the server', help('~ is your home folder on the server.')), remote),
         el('label.field', el('span', { text: 'Folder on this computer' }), el('div.input-row', local, browse)),
-        el('label.field', { title: 'File or folder names, separated by ";" - * and ? work.' }, el('span', { text: 'Skip' }), exclude),
+        el('label.field', el('span', 'Skip', help('File or folder names, separated by ";" - * and ? work.')), exclude),
         el('label.check', del, el('span', { text: 'Delete files here that were deleted on the server' })),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: isNew ? 'Start syncing' : 'Save', value: 'ok', primary: true, validate: () => {
