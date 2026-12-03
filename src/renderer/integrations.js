@@ -79,19 +79,33 @@
     securecrt: 'In SecureCRT: File → Export Settings… → XML. Or import the session folder itself (%APPDATA%\\VanDyke\\Config\\Sessions).',
     'securecrt-dir': 'Pick SecureCRT\'s Sessions folder (usually %APPDATA%\\VanDyke\\Config\\Sessions).',
     mremoteng: 'Pick confCons.xml (usually %APPDATA%\\mRemoteNG). Passwords are imported into the vault too.',
+    tabby: 'Pick Tabby\'s config.yaml (usually %APPDATA%\\tabby). Profiles, groups, passwords and the terminal settings.',
     sshconfig: 'Your OpenSSH client configuration, usually ~/.ssh/config.',
     csv: 'A table with a header row: name, host, port, protocol, username, folder, notes, key, serial, baud, platform.',
   };
 
   async function importFrom(format, opts = {}) {
     let data;
-    try { data = await vytty.sessions.importFrom(format, opts); } catch (e) { toast(e.message, 'error', 6000); return; }
+    try { data = await vytty.sessions.importFrom(format, opts); } catch (e) {
+      toast(e.message, 'error', 6000);
+      // A wrong Tabby vault passphrase: ask again.
+      if (format === 'tabby' && opts.password && opts.file) return importFrom(format, { file: opts.file });
+      return;
+    }
     if (!data) return;
     if (format === 'mremoteng' && data.protected && !opts.password) {
       const r = await inputBox('mRemoteNG master password', 'This file is protected. Enter its master password to import the passwords too, or cancel to import without passwords.', { password: true, okLabel: 'Import with passwords' });
       if (r && r.value) return importFrom(format, { file: data.file, password: r.value });
     }
-    if (!data.sessions.length) { toast(`No importable sessions found in that ${format === 'securecrt-dir' ? 'folder' : 'file'}`, 'error'); return; }
+    if (format === 'tabby' && data.protected && !opts.password) {
+      const r = await inputBox('Tabby vault passphrase', data.encrypted ? 'Tabby\'s config is encrypted with its vault.' : 'Passwords and keys are in Tabby\'s vault. Cancel to import without them.', { password: true, okLabel: 'Unlock' });
+      if (r && r.value) return importFrom(format, { file: data.file, password: r.value });
+      if (data.encrypted) return;
+    }
+    const settingsPatch = data.settings && Object.keys(data.settings).length ? data.settings : null;
+    if (!data.sessions.length && !settingsPatch) { toast(`No importable sessions found in that ${format === 'securecrt-dir' ? 'folder' : 'file'}`, 'error'); return; }
+    const applySettings = settingsPatch ? el('input', { type: 'checkbox', checked: true }) : null;
+    const warnings = data.warnings || [];
     const st = data.stats;
     const byType = Object.entries(st.byType || {}).sort((a, b) => b[1] - a[1]);
     const skipped = Object.entries(st.skipped || {}).filter(([, n]) => n > 0);
@@ -104,11 +118,14 @@
         el('div.kv', ...byType.flatMap(([t, n]) => [el('span.k', { text: t }), el('span.v', { text: String(n) })])),
         skipped.length ? el('p.muted', { style: { marginTop: '10px' }, text: `Skipped (no matching protocol in Vytty): ${skipped.map(([t, n]) => `${n} ${t}`).join(', ')}.` }) : null,
         pwCount ? el('div.notice.info', { style: { marginTop: '10px' }, text: `${pwCount} password${pwCount === 1 ? '' : 's'} will be stored in Vytty's encrypted vault${App.vault.unlocked ? '' : ' (unlock the vault first, otherwise they are skipped)'}.` }) : null,
-        el('p.muted', { text: 'Existing sessions with the same name, host and folder are left as they are.' }),
+        warnings.length ? el('p.muted', { style: { marginTop: '10px', whiteSpace: 'pre-line' }, text: warnings.slice(0, 8).join('\n') + (warnings.length > 8 ? `\n… ${warnings.length - 8} more` : '') }) : null,
+        applySettings ? el('label.check', { style: { marginTop: '10px' }, title: data.settingsList.join('\n') }, applySettings, el('span', { text: `Terminal settings from ${data.label} (${data.settingsList.length})` })) : null,
       ],
-      buttons: [{ label: 'Cancel', value: false }, { label: `Import ${data.sessions.length}`, value: true, primary: true }],
+      buttons: [{ label: 'Cancel', value: false }, { label: data.sessions.length ? `Import ${data.sessions.length}` : 'Import', value: true, primary: true }],
     });
     if (!ok) return;
+    if (applySettings && applySettings.checked) await importSettings(settingsPatch, data.label);
+    if (!data.sessions.length) return;
     const { idMap, added, skipped: dups } = mergeIntoTree(data.folders, data.sessions);
     await App.saveTree();
     const pw = await storeSecrets(data.secrets, idMap);
@@ -118,6 +135,16 @@
     if (added && users.size && await confirmBox('Set passwords per username?', `The imported sessions use ${users.size} username${users.size > 1 ? 's' : ''} (${[...users].slice(0, 6).join(', ')}${users.size > 6 ? ', …' : ''}). Set one password for each and every session with that login will use it. You can also do it later in Settings → Credentials.`, { okLabel: 'Set passwords', cancelLabel: 'Later' })) {
       await App.Credentials.perUser(newIds);
     }
+  }
+
+  // Terminal settings from another program (font, cursor, colours...).
+  async function importSettings(patch, label) {
+    const { customTheme, ...rest } = patch;
+    Object.assign(App.settings, rest);
+    if (customTheme) App.settings.customTheme = customTheme;
+    App.applyTheme();
+    await App.saveSettings();
+    toast(`Terminal settings imported from ${label}`, 'ok', 3500);
   }
 
   async function exportAs(format) {
@@ -213,6 +240,6 @@
     return [{ label: 'Open with', icon: 'more', submenu: [...items, ...(items.length && builtins.length ? ['-'] : []), ...builtins, '-', { label: 'External tools…', action: () => App.emit('open-settings', 'Integrations') }] }];
   }
 
-  App.Integrations = { importFrom, exportAs, netboxSync, netboxOpts, mergeIntoTree, ensureFolderPath, openUrls, HELP };
+  App.Integrations = { importFrom, importSettings, exportAs, netboxSync, netboxOpts, mergeIntoTree, ensureFolderPath, openUrls, HELP };
   App.Tools = { menuItems, launch: launchTool };
 })();

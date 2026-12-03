@@ -28,7 +28,7 @@
       width: 520,
       body: [
         el('label.field', el('span', { text: 'Name' }), name),
-        el('label.field', el('span', { text: 'Text to send' }), text, el('span.hint', { text: 'New lines and \\n send Enter. \\t = Tab, \\x03 = Ctrl+C. Without a trailing \\n the text is only typed.' })),
+        el('label.field', { title: 'New lines and \\n send Enter. \\t = Tab, \\x03 = Ctrl+C. Without a trailing \\n the text is only typed.' }, el('span', { text: 'Text to send' }), text),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'save', primary: true }],
     });
@@ -43,7 +43,7 @@
     const scroll = $('#panel-snippets .panel-scroll');
     const list = App.settings.snippets || [];
     if (!list.length) {
-      scroll.replaceChildren(el('div.panel-empty', 'Save commands you type often and send them with one click.', el('br'), el('button.btn.small.primary', { on: { click: () => edit() } }, icon('plus', 14), 'New snippet')));
+      scroll.replaceChildren(el('div.panel-empty', el('button.btn.small.primary', { on: { click: () => edit() } }, icon('plus', 14), 'New snippet')));
       return;
     }
     scroll.replaceChildren(...list.map((sn) => el('div.snippet', {
@@ -71,7 +71,7 @@
   function init() {
     const panel = $('#panel-snippets');
     panel.append(
-      el('div.panel-head', el('span.muted', { text: 'Click to send to the active tab', style: { flex: 1, fontSize: '12px', paddingLeft: '4px' } }),
+      el('div.panel-head', el('span', { style: { flex: 1 } }),
         el('button.icon-btn', { title: 'New snippet', on: { click: () => edit() } }, icon('plus'))),
       el('div.panel-scroll'));
     App.on('settings', render);

@@ -245,6 +245,25 @@ async fn openssh_legacy_algorithms() {
     drop(srv);
 }
 
+/// A private key kept in the vault (imported from Tabby's vault), no key file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_key_from_the_vault() {
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, _dir) = manager();
+    let key = std::fs::read_to_string(data("user_ed25519_encrypted")).unwrap();
+    let mut sess = session(srv.port, false, json!([]));
+    sess["keyPath"] = json!("");
+    sess["id"] = json!("");
+    mgr.open("v1".into(), json!({ "session": sess, "secret": { "privateKey": key, "passphrase": "key-pass" }, "cols": 80, "rows": 24 }));
+    until("connected", || rec.status("v1").as_deref() == Some("connected") || rec.closed("v1").is_some()).await;
+    assert_eq!(rec.status("v1").as_deref(), Some("connected"), "closed: {:?} text: {}", rec.closed("v1"), rec.text("v1"));
+    mgr.close("v1");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openssh_folder_sync() {
     let Some(sshd) = sshd_path() else {

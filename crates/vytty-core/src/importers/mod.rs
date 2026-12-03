@@ -10,6 +10,7 @@ pub mod mremoteng;
 pub mod putty;
 pub mod securecrt;
 pub mod sshconfig;
+pub mod tabby;
 pub mod xml;
 
 use crate::util::Obj;
@@ -31,6 +32,7 @@ pub const FORMATS: &[Format] = &[
     Format { id: "securecrt", label: "SecureCRT", directory: false, filter: ("SecureCRT XML export", &["xml"]) },
     Format { id: "securecrt-dir", label: "SecureCRT (session folder)", directory: true, filter: ("", &[]) },
     Format { id: "mremoteng", label: "mRemoteNG", directory: false, filter: ("mRemoteNG connections", &["xml"]) },
+    Format { id: "tabby", label: "Tabby", directory: false, filter: ("Tabby config", &["yaml", "yml"]) },
     Format { id: "sshconfig", label: "OpenSSH config", directory: false, filter: ("SSH config", &["*"]) },
     Format { id: "csv", label: "CSV", directory: false, filter: ("CSV", &["csv", "txt", "tsv"]) },
 ];
@@ -43,6 +45,7 @@ pub fn format(id: &str) -> Option<&'static Format> {
 pub fn default_path(id: &str) -> Option<PathBuf> {
     match id {
         "sshconfig" => Some(sshconfig::default_path()),
+        "tabby" => tabby::default_path(),
         _ => None,
     }
 }
@@ -55,6 +58,7 @@ pub fn parse_import(format: &str, data: &[u8], password: Option<&str>) -> Result
         "securecrt" => securecrt::parse_xml_export(data),
         "mremoteng" => mremoteng::parse(data, password),
         "sshconfig" => sshconfig::parse(data),
+        "tabby" => tabby::parse(data, password),
         "csv" => csv::parse(data),
         _ => bail!("Unknown import format {format}"),
     }

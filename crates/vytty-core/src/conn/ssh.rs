@@ -164,6 +164,11 @@ fn port_of(session: &Value) -> u16 {
 /// The private key of a session, asking for its passphrase when needed.
 async fn load_private_key(mgr: &Arc<Manager>, conn: &Conn, session: &Value, secret: &Obj) -> Result<Option<PrivateKey>> {
     let path = s(session.get("keyPath"));
+    // A key kept in the vault (imported from Tabby's vault).
+    let in_vault = s(secret.get("privateKey"));
+    if path.is_empty() && !in_vault.is_empty() {
+        return decode_key(mgr, session, secret, &in_vault, "the key in the vault").await.map(Some);
+    }
     if path.is_empty() {
         return Ok(None);
     }
@@ -174,10 +179,14 @@ async fn load_private_key(mgr: &Arc<Manager>, conn: &Conn, session: &Value, secr
         return Ok(None);
     }
     let text = std::fs::read_to_string(&path).map_err(|e| anyhow!("Cannot load key: {e}"))?;
+    decode_key(mgr, session, secret, &text, &path).await.map(Some)
+}
+
+async fn decode_key(mgr: &Arc<Manager>, session: &Value, secret: &Obj, text: &str, path: &str) -> Result<PrivateKey> {
     let stored = s(secret.get("passphrase"));
-    let first = russh::keys::decode_secret_key(&text, if stored.is_empty() { None } else { Some(stored.as_str()) });
+    let first = russh::keys::decode_secret_key(text, if stored.is_empty() { None } else { Some(stored.as_str()) });
     match first {
-        Ok(k) => Ok(Some(k)),
+        Ok(k) => Ok(k),
         Err(e) if matches!(e, russh::keys::Error::KeyIsEncrypted) || !stored.is_empty() || e.to_string().to_lowercase().contains("encrypt") => {
             let id = s(session.get("id"));
             let ans = mgr
@@ -186,11 +195,11 @@ async fn load_private_key(mgr: &Arc<Manager>, conn: &Conn, session: &Value, secr
                 .await
                 .ok_or_else(|| anyhow!("Key passphrase required"))?;
             let pass = s(ans.get("value"));
-            let key = russh::keys::decode_secret_key(&text, Some(&pass)).map_err(|e| anyhow!("Cannot load key: {e}"))?;
+            let key = russh::keys::decode_secret_key(text, Some(&pass)).map_err(|e| anyhow!("Cannot load key: {e}"))?;
             if truthy(ans.get("save")) && !id.is_empty() {
                 mgr.save_secret(&id, [("passphrase".to_string(), json!(pass))].into_iter().collect());
             }
-            Ok(Some(key))
+            Ok(key)
         }
         Err(e) => bail!("Cannot load key: {e}"),
     }

@@ -14,11 +14,9 @@
   const rememberBox = (st) => {
     if (!st.canRemember) return { node: null, checked: () => false };
     const cb = el('input', { type: 'checkbox', checked: true });
-    const node = el('div',
-      el('label.check', cb, el('span', { text: 'Remember on this computer' })),
-      el('p.muted', { style: { fontSize: '12px', margin: '2px 0 0 24px' }, text: navigator.userAgent.includes('Windows')
-        ? 'Unlocks by itself for your Windows account on this PC. A copy of the folder on another PC still asks.'
-        : 'Unlocks by itself with your desktop keyring. Another computer still asks.' }));
+    const node = el('label.check', { title: navigator.userAgent.includes('Windows')
+      ? 'Unlocks by itself for your Windows account on this PC. A copy of the folder on another PC still asks.'
+      : 'Unlocks by itself with your desktop keyring. Another computer still asks.' }, cb, el('span', { text: 'Remember on this computer' }));
     return { node, checked: () => cb.checked };
   };
   async function rememberIfAsked(box) {

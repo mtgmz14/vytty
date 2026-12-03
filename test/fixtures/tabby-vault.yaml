@@ -1,0 +1,44 @@
+version: 8
+profiles:
+  - type: ssh
+    name: core-sw1
+    options:
+      host: 10.20.0.1
+      user: netops
+      privateKeys:
+        - vault://f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d
+    group: 7c1f6a2e-1d43-4c55-9f5e-2b0d3f0c9a10
+    id: ssh:custom:5e0c2b0e-8a6f-4b0e-9a8e-0b6d2f1a4c11
+    icon: fas fa-desktop
+  - type: ssh
+    name: bastion
+    options:
+      host: bastion.example.net
+      port: 2200
+      user: jump
+    id: ssh:custom:1a2b3c4d-0000-4000-8000-000000000001
+  - type: serial
+    name: console COM4
+    options:
+      port: COM4
+      baudrate: 9600
+    id: serial:custom:9f9f9f9f-0000-4000-8000-000000000002
+groups:
+  - id: 7c1f6a2e-1d43-4c55-9f5e-2b0d3f0c9a10
+    name: Core switches
+terminal:
+  font: JetBrains Mono
+  fontSize: 15
+  cursor: underline
+  cursorBlink: false
+  copyOnSelect: false
+  rightClick: menu
+  pasteOnMiddleClick: true
+  scrollbackLines: 50000
+vault:
+  version: 1
+  contents: ntn3IWbeNiP3iIQMur8rk4oBmOSY8vgR4tM0VeDt77ZqH+19WCpM6g4qL9jirmhfqN/D4OfXabJW7t3iBCMv/ihPhFiPo2Rv/3DK3vOER3Xk0WQc8G901KEZx7CDpKWXRmwjDjDM8+qMD3EILhBdlZKEZe9DL6tcrlvIpVM/eZmWiXD78Rw4/YHK3BbuSojVsg+cK55PypCaKJ3vSxshl9P3wJQeA9UjMgD1P+6DmRrpg38Y1kHgzQdTscag1AZet9ubxTL2O8wY3g8x/qg6DxMRvb9OZjc5tiG0KSDVPRoyq/3vFfSlkOEPEWzLg8IZCyzSwC3Nh50tyqIvu9hRjzUP3Dbz5d9Qm4FgaUdMrQJrir+kypwSM5OdHLyvm+pu3prRw2JU3k+wf5iopzGFQ3XnAi8J11Fw1btYRPPf7r+Wc9JuAmH5dqvGGBaBMxCfhne/02hcq2KCoq41Z3hfnIZzzC80fxtuaSNzepDR/+Fvw1VvH+YcbunKMCt40i4x0ph2IBYTrzohaNeKYJq/qJEf5KCCe85AXy8mH4HEywiOBOcydKQDeVgE9UcRuuRJhCmppeHanRGj8EyKradnVbfLg9xgRYyBU2WY584eJDrj3VKvGymDqLXIdSGC7XTE79lhHZQoHY6HC6dTm4M1xmaob4VENOhyWfR2fzhG1SSrc1yJHlFShfRb4kU8LfrgeGXyNewE6q1Ts1stAmLB1aSPfBFYlq0W3eqa4vhfybQmxYTDTuzEwRmlLlYN97BPoJpaB945FhqrdPwyl3nEJ6gTtgYlOyDJrNxg007VMMMloGMF2mX9jCL1/DWX2ftt2JAWgKS5kzhP85Vp87FQhtPBsZvLCOGo6jyIlutKb+XDZxIMSTCpo5MVP/tpprBJITHw5sUmiVipySBcZS8itzFat5rqQefWIk5eUQ/3wiE2EL89wqlGHuzmQlOzxamrWezInEWl/CAyqoKJTjq33WWFM2UIHkaSejavbW+Eq2esMHUQza2u0YpEEZ7xEs0g
+  keySalt: d31de0e05ff7a78f
+  iv: a215412b60b830b93e979c4793cff166
+configSync:
+  parts: {}

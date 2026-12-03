@@ -261,3 +261,39 @@ fn vault_written_by_0_10_opens() {
     assert_eq!(v.get("s9").unwrap()["password"], json!("nomaster"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// config.yaml files with a vault encrypted the way Tabby does it (Node's
+/// crypto, the code of tabby-core's vault.service.ts).
+#[test]
+fn tabby_vault_and_encrypted_config() {
+    let yaml = read("tabby-vault.yaml");
+    let without = parse_import("tabby", &yaml, None).unwrap();
+    assert_eq!(without["protected"], json!(true));
+    assert!(without["secrets"].as_object().unwrap().is_empty());
+    assert_eq!(sessions(&without).len(), 3);
+    assert_eq!(folder_path(&without, &by_name(&without, "core-sw1")["folderId"]), "Tabby/Core switches");
+    let with = parse_import("tabby", &yaml, Some("tabby-fixture")).unwrap();
+    assert_eq!(with["protected"], json!(false));
+    let secret = |r: &Map<String, Value>, n: &str| r["secrets"][by_name(r, n)["id"].as_str().unwrap()].clone();
+    assert_eq!(secret(&with, "bastion")["password"], json!("bastion-pass"));
+    let core = secret(&with, "core-sw1");
+    assert_eq!(core["password"], json!("core-pass"));
+    assert_eq!(core["passphrase"], json!("key-pass"), "key passphrase found by the key's hash");
+    assert!(core["privateKey"].as_str().unwrap().starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert_eq!(by_name(&with, "console COM4")["serialPath"], json!("COM4"));
+    let st = &with["settings"];
+    assert_eq!(
+        (st["fontFamily"].clone(), st["fontSize"].clone(), st["cursorStyle"].clone(), st["rightClick"].clone(), st["scrollback"].clone()),
+        (json!("'JetBrains Mono', monospace"), json!(15), json!("underline"), json!("menu"), json!(50000))
+    );
+    assert!(parse_import("tabby", &yaml, Some("wrong")).unwrap_err().to_string().contains("Wrong Tabby vault passphrase"));
+
+    let enc = read("tabby-encrypted.yaml");
+    let locked = parse_import("tabby", &enc, None).unwrap();
+    assert_eq!((locked["encrypted"].clone(), sessions(&locked).len()), (json!(true), 0));
+    let open = parse_import("tabby", &enc, Some("tabby-fixture")).unwrap();
+    assert_eq!(sessions(&open).len(), 3);
+    assert_eq!(secret(&open, "bastion")["password"], json!("bastion-pass"));
+    assert_eq!(by_name(&open, "bastion")["port"], json!(2200));
+    assert_eq!(open["settings"]["fontSize"], json!(15));
+}
