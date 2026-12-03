@@ -20,8 +20,8 @@ plik „wygląda podobnie” do złośliwego oprogramowania. Vytty do 0.9.1 zbie
 | Środowisko uruchomieniowe, którym da się uruchamiać skrypty (Node.js w Electronie) | tak | nie (Electron fuses) | **nie ma go wcale** |
 
 Na służbowym komputerze ustaw w *Ustawienia → About* aktualizacje na **„Only tell me”**. Wtedy Vytty niczego nie
-pobiera, a nowe wersje ściągasz przeglądarką. Od 0.11 plik `Vytty-x.y.z-portable.exe` i `Vytty.exe` z paczki `.zip`
-to ten sam plik, więc możesz wybrać dowolny.
+pobiera, a nowe wersje ściągasz przeglądarką. Od 0.15 wydanie na Windows to sam plik `Vytty-x.y.z-portable.exe`
+(bez paczki `.zip`).
 
 **Najważniejsze: żadna sztuczka w kodzie nie zastąpi podpisu cyfrowego.** Niepodpisany plik, który zmienia się
 z każdym wydaniem, zawsze będzie oceniany „od zera”. Podpis daje modelowi silny sygnał zaufania. Pozwala też
@@ -59,7 +59,7 @@ Krok po kroku:
    - zmienne (*Variables*): `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG` (`vytty`),
      `SIGNPATH_POLICY_SLUG` (`release-signing`),
    - sekret: `SIGNPATH_API_TOKEN`.
-5. Od tej chwili workflow sam wysyła `Vytty.exe` do podpisu (przed spakowaniem do `.zip`), czeka na Twoje
+5. Od tej chwili workflow sam wysyła `Vytty.exe` do podpisu, czeka na Twoje
    zatwierdzenie w SignPath i wydaje podpisane pliki. Bez tych zmiennych buduje się jak dotąd, bez podpisu.
 
 ### 2. Microsoft Store (darmowe, Microsoft podpisuje paczkę)

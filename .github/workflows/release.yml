@@ -135,7 +135,7 @@ jobs:
         shell: pwsh
         run: Copy-Item signed-exe\Vytty.exe dist\win-unpacked\Vytty.exe -Force
 
-      - name: Package (portable .exe + zip)
+      - name: Package (portable .exe)
         run: node scripts/package-win.js dist/win-unpacked/Vytty.exe
 
       - name: Smoke test (the app starts, loads its UI and exits)
@@ -153,7 +153,6 @@ jobs:
         with:
           name: vytty-windows
           path: |
-            dist/Vytty-*-win-x64.zip
             dist/Vytty-*-portable.exe
           if-no-files-found: error
 
@@ -172,10 +171,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: npm ci
       - run: node scripts/build-ui.js
-      - name: Core tests on Windows (DPAPI "remember on this computer", paths, updater)
+      # The OpenSSH agent built into Windows with one key, and no Pageant (issue #7).
+      - name: Start the Windows OpenSSH agent with a key
+        shell: cmd
+        run: |
+          sc config ssh-agent start= demand
+          net start ssh-agent
+          "%WINDIR%\System32\OpenSSH\ssh-keygen.exe" -q -t ed25519 -N "" -f "%RUNNER_TEMP%\vytty_agent_key"
+          "%WINDIR%\System32\OpenSSH\ssh-add.exe" "%RUNNER_TEMP%\vytty_agent_key"
+          "%WINDIR%\System32\OpenSSH\ssh-add.exe" -l
+      - name: Core tests on Windows (DPAPI "remember on this computer", OpenSSH agent, paths, updater)
         run: cargo test -p vytty-core --lib --locked
         env:
           VYTTY_EXPECT_OS_KEYSTORE: "1"
+          VYTTY_EXPECT_SSH_AGENT: "1"
       - run: cargo build -p vytty --locked
       - name: End-to-end test
         run: node test/e2e/run.js

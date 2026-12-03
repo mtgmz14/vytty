@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.14.1 - 2026-12-03
+
+**Fixes**
+- Logging in with the SSH agent on Windows works with the OpenSSH agent built into Windows (service `ssh-agent`)
+  ([#7](https://github.com/mtgmz14/vytty/issues/7)). Vytty used to pick Pageant even when Pageant was not running and
+  never asked the OpenSSH agent, so the login failed with "All configured authentication methods failed". Now it asks
+  `SSH_AUTH_SOCK`, the OpenSSH agent and Pageant in turn and uses the keys of every agent that has some.
+- When the agent does not log you in, the terminal and the session log say why: agent not running, no keys loaded
+  (`ssh-add`), a key the server did not accept, or a failed signature.
+
+**Releases**
+- The Windows download is the `.exe` alone: no more `.zip` with the same file inside. Copies unpacked from an older
+  zip keep updating themselves from the `.exe`.
+
 ## 0.14.0 - 2026-12-03
 
 **Import from Tabby: sessions and settings**

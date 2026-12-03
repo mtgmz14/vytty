@@ -53,7 +53,7 @@ function parseArgs(argv, env = process.env) {
 const publicKeyOf = (pem) => crypto.createPublicKey(crypto.createPrivateKey(pem)).export({ type: 'spki', format: 'der' }).toString('base64');
 
 // Files every release has; the app picks its download by these names.
-const requiredAssets = (version) => ['portable', 'folder', 'appimage'].map((m) => V.assetNameFor(m, version));
+const requiredAssets = (version) => ['portable', 'appimage'].map((m) => V.assetNameFor(m, version));
 
 // Checks downloaded release files against SHA256SUMS.txt and returns the
 // [name, sha256] entries. Throws listing every problem it found.

@@ -123,7 +123,6 @@ Grab a file from the [Releases](https://github.com/mtgmz14/vytty/releases) page:
 | File | |
 | --- | --- |
 | `Vytty-x.y.z-portable.exe` | Windows: the program itself, one file. Put it in a folder of its own (e.g. `C:\Tools\Vytty`) and run it |
-| `Vytty-x.y.z-win-x64.zip` | Windows: the same file as `Vytty.exe` in a zip |
 | `Vytty-x.y.z.AppImage` | Linux |
 
 The first start creates `VyttyData` next to the program and asks you to set up the vault. On Windows Vytty uses the
@@ -222,7 +221,7 @@ npm start            # build the UI and run a development build (data goes to ./
 npm run test:rust    # backends against test SSH / Telnet servers, importers, vault, updater
 npm test             # UI and release tooling tests
 npm run test:e2e     # end-to-end: drives the real app (Linux: run it under xvfb-run)
-npm run dist:win     # dist/Vytty-<version>-portable.exe and -win-x64.zip
+npm run dist:win     # dist/Vytty-<version>-portable.exe
 npm run dist:linux   # an AppImage in target/release/bundle/appimage
 ```
 

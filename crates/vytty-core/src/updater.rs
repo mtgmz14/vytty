@@ -110,7 +110,7 @@ impl Updater {
     }
 
     /// The release asset this copy updates from: on Windows always the single
-    /// .exe (the zip holds the same file), on Linux the AppImage.
+    /// .exe (also for a Vytty.exe unpacked from an old zip), on Linux the AppImage.
     fn asset_kind(&self) -> Option<&'static str> {
         match self.mode()? {
             InstallMode::Portable | InstallMode::Folder => Some("portable"),
@@ -130,7 +130,7 @@ impl Updater {
         let tag = percent_encoding::percent_decode_str(&tag).decode_utf8_lossy().to_string();
         let ver = tag.trim_start_matches(['v', 'V']).to_string();
         let asset = |name: String| json!({ "name": name, "browser_download_url": format!("{}/download/{tag}/{name}", self.base_url), "size": 0 });
-        let mut assets: Vec<Value> = ["portable", "folder", "appimage"].iter().filter_map(|m| v::asset_name_for(m, &ver)).map(asset).collect();
+        let mut assets: Vec<Value> = ["portable", "appimage"].iter().filter_map(|m| v::asset_name_for(m, &ver)).map(asset).collect();
         assets.push(asset(v::SUMS_NAME.into()));
         assets.push(asset(v::SIG_NAME.into()));
         Ok(json!({ "tag_name": tag, "html_url": format!("{}/tag/{tag}", self.base_url), "body": "", "assets": assets }))

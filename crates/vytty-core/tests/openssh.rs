@@ -245,6 +245,57 @@ async fn openssh_legacy_algorithms() {
     drop(srv);
 }
 
+/// "Use SSH agent": no agent, an agent without keys (both explained in the
+/// terminal), then the agent with the key logs in. SSH_AUTH_SOCK is process
+/// wide; the other tests here do not use an agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_agent_login_and_diagnostics() {
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, dir) = manager();
+    let mut sess = session(srv.port, false, json!([]));
+    sess["keyPath"] = json!("");
+    sess["id"] = json!("");
+    sess["useAgent"] = json!(true);
+    let open = |id: &str| mgr.open(id.into(), json!({ "session": sess.clone(), "cols": 80, "rows": 24 }));
+
+    let sock = dir.join("agent.sock");
+    std::env::set_var("SSH_AUTH_SOCK", &sock);
+    open("a1");
+    until("a1 closed", || rec.closed("a1").is_some()).await;
+    assert!(rec.text("a1").contains("SSH agent - SSH agent at") && rec.text("a1").contains("not running"), "{}", rec.text("a1"));
+
+    let mut agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&sock).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(Instant::now() < end, "ssh-agent did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    open("a2");
+    until("a2 closed", || rec.closed("a2").is_some()).await;
+    assert!(rec.text("a2").contains("holds no keys"), "{}", rec.text("a2"));
+
+    let key = dir.join("agent_key");
+    std::fs::copy(data("user_ed25519_encrypted"), &key).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(Command::new("ssh-keygen").args(["-q", "-p", "-P", "key-pass", "-N", "", "-f"]).arg(&key).status().unwrap().success());
+    assert!(Command::new("ssh-add").arg("-q").arg(&key).env("SSH_AUTH_SOCK", &sock).status().unwrap().success());
+    open("a3");
+    until("a3 connected", || rec.status("a3").as_deref() == Some("connected") || rec.closed("a3").is_some()).await;
+    assert_eq!(rec.status("a3").as_deref(), Some("connected"), "closed: {:?} text: {}", rec.closed("a3"), rec.text("a3"));
+    assert!(!rec.text("a3").contains("SSH agent -"), "no agent notes after a good login: {}", rec.text("a3"));
+    mgr.close("a3");
+    let _ = agent.kill();
+    let _ = agent.wait();
+}
+
 /// A private key kept in the vault (imported from Tabby's vault), no key file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openssh_key_from_the_vault() {
