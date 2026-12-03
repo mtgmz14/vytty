@@ -2,7 +2,8 @@
 //!
 //! Every download is checked against SHA256SUMS.txt, whose Ed25519 signature
 //! must match a key built into the app. No helper processes, no installer:
-//! Vytty is one executable. A versioned file (Vytty-0.11.0-portable.exe,
+//! Vytty is one executable and keeps its data elsewhere (datadir.rs), so an
+//! update only swaps that file. A versioned file (Vytty-0.11.0-portable.exe,
 //! Vytty-0.11.0.AppImage) gets the new version saved next to it, started, and
 //! the old file removed only after the new one has started; a renamed copy
 //! (Vytty.exe from the zip) is swapped in place (the running file is renamed
@@ -328,7 +329,7 @@ impl Updater {
             if mode == InstallMode::Folder && dir.join("resources").join("app.asar").is_file() {
                 removed.extend(remove_electron_files(&dir));
             }
-            for p in walk_old_files(&dir) {
+            for p in walk_old_files(&dir, &self.paths.data_dir) {
                 if remove_file(&p) {
                     removed.push(p);
                 }
@@ -380,7 +381,10 @@ fn remove_file(p: &Path) -> bool {
     std::fs::remove_file(p).is_ok()
 }
 
-fn walk_old_files(root: &Path) -> Vec<PathBuf> {
+/// `*.vytty-old` files below the program's folder. The data folder (which can
+/// be in there, e.g. Documents\Vytty with Vytty.exe in it) and an old
+/// VyttyData are user data: never touched.
+fn walk_old_files(root: &Path, data_dir: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -388,8 +392,8 @@ fn walk_old_files(root: &Path) -> Vec<PathBuf> {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if d == root && (name == "VyttyData" || name == STAGING) {
-                    continue; // user data: never touched
+                if (d == root && (name == "VyttyData" || name == STAGING)) || same_path(&p, data_dir) {
+                    continue;
                 }
                 stack.push(p);
             } else if name.ends_with(OLD) {

@@ -102,6 +102,11 @@
       get: () => call('settings:get'),
       save: (s) => call('settings:save', s),
     },
+    dataDir: {
+      browse: (start) => call('data:browse', start || ''),
+      check: (location, name) => call('data:check', location, name),
+      move: (location, name) => call('data:move', location, name),
+    },
     sessions: {
       get: () => call('sessions:get'),
       save: (tree) => call('sessions:save', tree),

@@ -215,6 +215,14 @@ fn cleanup_after_electron_folder_update_keeps_everything_else() {
     std::fs::write(&paths.vault, b"{}").unwrap();
     std::fs::write(paths.data_dir.join("keep.vytty-old"), b"inside the data folder").unwrap();
     vytty_core::util::write_json(&paths.update_state, &json!({ "mode": "folder", "folder": dir, "version": "0.11.0" })).unwrap();
+    // A data folder of another name in the program's folder (Vytty.exe kept
+    // in Documents\Vytty, say) is left alone too.
+    let other = Paths::new(dir.join("Data"));
+    std::fs::create_dir_all(&other.data_dir).unwrap();
+    std::fs::write(other.data_dir.join("keep.vytty-old"), b"inside the data folder").unwrap();
+    Updater::new(launch_windows(&exe), other.clone(), "0.11.0").cleanup();
+    assert!(other.data_dir.join("keep.vytty-old").exists(), "the data folder is never touched");
+    std::fs::write(dir.join(".vytty-cleanup"), b"0.11.0").unwrap();
     Updater::new(launch_windows(&exe), paths.clone(), "0.11.0").cleanup();
     for gone in ["Vytty.exe.vytty-old", "resources", "locales", "ffmpeg.dll", "icudtl.dat", "resources.pak", "LICENSES.chromium.html", ".vytty-cleanup", ".vytty-update"] {
         assert!(!dir.join(gone).exists(), "{gone} should be removed");

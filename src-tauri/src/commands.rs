@@ -70,6 +70,17 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             saved
         }
 
+        // ---------------------------------------------------- data folder
+        "data:browse" => {
+            let dir = Some(PathBuf::from(a_s(0))).filter(|d| d.is_dir());
+            json!(dialogs::open_dir(window, Opts { title: Some("Location of the data folder".into()), directory: dir, ..Default::default() }).await.map(|p| p.to_string_lossy().to_string()))
+        }
+        "data:check" => json!(crate::datafolder::check(st, &a_s(0), &a_s(1))?),
+        "data:move" => {
+            crate::datafolder::change(app, window, st, &a_s(0), &a_s(1))?;
+            json!(true)
+        }
+
         // ------------------------------------------------------- sessions
         "sessions:get" => st.store.get_sessions(),
         "sessions:save" => {

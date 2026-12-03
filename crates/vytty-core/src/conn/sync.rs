@@ -10,7 +10,7 @@
 //! left off. Downloads go to a temporary file that is renamed when complete.
 //!
 //! Local files are never lost. Vytty remembers what it downloaded (size and
-//! time, in VyttyData/sync/<job>.json); a local file that differs from that -
+//! time, in sync/<job>.json in the data folder); a local file that differs from that -
 //! changed here - is kept as "name (local <time>).ext" before the server
 //! version replaces it. Deletions are mirrored only when asked to and only
 //! for files that are still exactly as they were downloaded.

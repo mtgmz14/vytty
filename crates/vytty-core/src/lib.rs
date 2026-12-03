@@ -1,5 +1,6 @@
 //! Vytty's backend: everything the window (src-tauri) calls into. No GUI code.
 pub mod conn;
+pub mod datadir;
 pub mod dragout;
 pub mod events;
 pub mod exporters;
@@ -16,3 +17,4 @@ pub mod updater;
 pub mod urlhandler;
 pub mod util;
 pub mod vault;
+pub mod winstate;

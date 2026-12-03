@@ -1,5 +1,6 @@
-//! Where Vytty keeps its data. Vytty is portable: everything lives next to
-//! the executable in "VyttyData" (or ./data when running a development build).
+//! Where Vytty keeps its data: release builds in <Documents>/Vytty or the
+//! folder chosen in the settings (see datadir.rs), development builds in ./data.
+//! The program file itself stands alone: nothing is created next to it.
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -36,12 +37,12 @@ impl Paths {
     }
 }
 
-/// How this copy was installed; decides how it updates and where data goes.
+/// How this copy was installed; decides how it updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallMode {
-    /// Windows, Vytty-x.y.z-portable.exe (a single file, data next to it).
+    /// Windows, Vytty-x.y.z-portable.exe (a single file).
     Portable,
-    /// Windows, Vytty.exe from the zip (or renamed), data next to it.
+    /// Windows, Vytty.exe from the zip (or renamed).
     Folder,
     /// Linux AppImage.
     AppImage,
@@ -111,49 +112,60 @@ impl Launch {
         None
     }
 
-    pub fn data_dir(&self, dev_dir: &Path) -> PathBuf {
+    /// The data folder when it is not the user's to choose: VYTTY_DATA_DIR,
+    /// the smoke test's throw-away folder or ./data of a development build.
+    /// `None` for a release build (see `datadir::resolve`).
+    pub fn fixed_data_dir(&self, dev_dir: &Path) -> Option<(PathBuf, DataSource)> {
         if let Some(d) = &self.env_data_dir {
-            return d.clone();
+            return Some((d.clone(), DataSource::Env));
         }
         // CI smoke test of a packaged build: never touch a real data folder.
         if self.smoke_test {
-            return std::env::temp_dir().join(format!("vytty-smoke-{}", std::process::id()));
+            return Some((std::env::temp_dir().join(format!("vytty-smoke-{}", std::process::id())), DataSource::Smoke));
         }
         if !self.packaged {
-            return dev_dir.to_path_buf();
+            return Some((dev_dir.to_path_buf(), DataSource::Dev));
         }
-        // winget replaces its package folder on upgrade: keep the data outside it.
-        if self.windows && is_winget_path(&self.exe) {
-            if let Some(local) = dirs::data_local_dir() {
-                return local.join("Vytty").join("VyttyData");
-            }
-        }
-        // The AppImage itself is mounted read-only: keep the data next to the .AppImage file.
-        let base = self.user_file();
-        let dir = base.parent().map(Path::to_path_buf).unwrap_or_default();
-        let candidate = dir.join("VyttyData");
-        if candidate.exists() || dir_writable(&dir) {
-            return candidate;
-        }
-        // Installed somewhere read-only (e.g. /usr/bin): the per-user data folder.
-        dirs::data_dir().map(|d| d.join("Vytty")).unwrap_or(candidate)
+        None
+    }
+}
+
+/// What decided where the data folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataSource {
+    /// The VYTTY_DATA_DIR environment variable.
+    Env,
+    Smoke,
+    /// A development build: ./data.
+    Dev,
+    /// Chosen in the settings (or kept where it was when a move failed).
+    Chosen,
+    /// <Documents>/Vytty.
+    Default,
+}
+
+/// The per-user folders of the system, collected once (a struct so tests can
+/// point them elsewhere).
+#[derive(Clone, Debug, Default)]
+pub struct UserDirs {
+    pub documents: Option<PathBuf>,
+    /// Roaming application data on Windows, ~/.local/share on Linux.
+    pub data: Option<PathBuf>,
+    /// %LOCALAPPDATA% on Windows.
+    pub local_data: Option<PathBuf>,
+    /// Where the pointer to a chosen data folder is kept (%APPDATA%, ~/.config).
+    pub config: Option<PathBuf>,
+}
+
+impl UserDirs {
+    pub fn from_system() -> Self {
+        UserDirs { documents: dirs::document_dir(), data: dirs::data_dir(), local_data: dirs::data_local_dir(), config: dirs::config_dir() }
     }
 }
 
 pub fn is_winget_path(p: &Path) -> bool {
     let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
     s.contains("\\microsoft\\winget\\packages\\")
-}
-
-fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".vytty-write-test-{}", std::process::id()));
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 #[cfg(test)]
@@ -183,14 +195,16 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_next_to_the_appimage_not_inside_its_mount() {
-        let dir = std::env::temp_dir().join(format!("vytty-paths-{}", crate::util::uid()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut l = launch("/tmp/.mount_x/vytty", false);
-        l.appimage = Some(dir.join("Vytty-0.11.0.AppImage"));
-        assert_eq!(l.data_dir(Path::new("/dev")), dir.join("VyttyData"));
+    fn fixed_data_dirs() {
+        let mut l = launch(r"D:\Tools\Vytty.exe", true);
+        assert_eq!(l.fixed_data_dir(Path::new("/dev")), None, "a release build: the user's folder");
         l.env_data_dir = Some(PathBuf::from("/custom"));
-        assert_eq!(l.data_dir(Path::new("/dev")), PathBuf::from("/custom"));
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(l.fixed_data_dir(Path::new("/dev")), Some((PathBuf::from("/custom"), DataSource::Env)));
+        l.env_data_dir = None;
+        l.smoke_test = true;
+        assert_eq!(l.fixed_data_dir(Path::new("/dev")).map(|d| d.1), Some(DataSource::Smoke));
+        l.smoke_test = false;
+        l.packaged = false;
+        assert_eq!(l.fixed_data_dir(Path::new("/dev")), Some((PathBuf::from("/dev"), DataSource::Dev)));
     }
 }

@@ -485,6 +485,23 @@
       checkAlignment(`settings ${section}`);
       await shot(`06-settings-${section.replace(/\W+/g, '-').toLowerCase()}`);
     }
+    // The data folder is fixed by VYTTY_DATA_DIR here: the button says so, and
+    // the backend refuses a move.
+    const change = [...document.querySelectorAll('.settings-content button')].find((b) => b.textContent === 'Change…');
+    ok(change && change.disabled && change.title === 'Set by VYTTY_DATA_DIR', 'data folder button');
+    App.DataFolder.change();
+    await until(() => [...document.querySelectorAll('.modal h2')].some((h) => h.textContent === 'Data folder'), 'the data folder dialog');
+    const dlg = [...document.querySelectorAll('.modal')].pop();
+    const [locInput, nameInput] = dlg.querySelectorAll('input');
+    eq([locInput.value, nameInput.value], [App.info.data.location, App.info.data.name], 'current data folder');
+    [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'Use default').click();
+    eq([locInput.value, nameInput.value], [App.info.data.defaultLocation, 'Vytty'], 'default data folder');
+    [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'OK').click();
+    await until(() => !dlg.querySelector('.notice.danger').classList.contains('hidden'), 'the refusal');
+    eq(dlg.querySelector('.notice.danger').textContent, 'Set by VYTTY_DATA_DIR', 'refusal');
+    checkAlignment('data folder dialog');
+    await shot('06-data-folder');
+    dlg._close(null);
     document.querySelector('.modal')._close(null);
 
     step = 'icon alignment';
