@@ -45,9 +45,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-speed' }}
-  # Signing (SignPath may wait for a manual approval) only for builds that may be released.
-  SIGN: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+  VYTTY_SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-speed' }}
 
 jobs:
   # Tags: wait for the tests of the same commit on main instead of repeating them.
@@ -141,13 +139,17 @@ jobs:
           sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
       - uses: actions/cache/save@v6
-        if: env.SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+        if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
         with:
           path: ~/apt-archives
           key: ${{ steps.apt.outputs.key }}
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ env.SAVE_CACHES }}
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
       # No install scripts: they only build ssh2's optional native crypto (2 minutes on Windows).
       - run: npm ci --ignore-scripts
       - name: UI and release tooling tests
@@ -183,13 +185,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ env.SAVE_CACHES }}
-      - name: Windows Defender (diagnostics)
-        shell: pwsh
-        run: Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, BehaviorMonitorEnabled, IoavProtectionEnabled | Format-List
-        continue-on-error: true
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
       - run: node scripts/build-ui.js
       # The OpenSSH agent built into Windows with one key, and no Pageant (issue #7).
@@ -218,15 +220,22 @@ jobs:
     permissions:
       contents: read
       actions: read
+    env:
+      # Code signing (SignPath waits for a manual approval) only for builds that may be released.
+      VYTTY_SIGN: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ env.SAVE_CACHES }}
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
       - run: node scripts/build-ui.js
       - name: Build Vytty.exe
@@ -239,7 +248,7 @@ jobs:
 
       # A .pfx certificate or Azure Artifact Signing (no-op when not configured).
       - name: Sign Vytty.exe (certificate file / Azure)
-        if: env.SIGN == 'true'
+        if: env.VYTTY_SIGN == 'true'
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
@@ -253,14 +262,14 @@ jobs:
 
       # SignPath.io (free code signing for open source).
       - name: Upload Vytty.exe for signing
-        if: env.SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         id: unsigned-exe
         uses: actions/upload-artifact@v7
         with:
           name: unsigned-exe
           path: dist/win-unpacked/Vytty.exe
       - name: Sign Vytty.exe (SignPath)
-        if: env.SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -272,7 +281,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-exe
       - name: Use the signed Vytty.exe
-        if: env.SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         shell: pwsh
         run: Copy-Item signed-exe\Vytty.exe dist\win-unpacked\Vytty.exe -Force
 
@@ -296,7 +305,7 @@ jobs:
           path: |
             dist/Vytty-*-portable.exe
           if-no-files-found: error
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 14 }}
+          retention-days: ${{ !startsWith(github.ref, 'refs/tags/v') && '14' || '' }}
 
   linux:
     # The oldest supported Ubuntu: the AppImage then runs on older distributions too.
@@ -332,13 +341,17 @@ jobs:
           sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
       - uses: actions/cache/save@v6
-        if: env.SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+        if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
         with:
           path: ~/apt-archives
           key: ${{ steps.apt.outputs.key }}
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ env.SAVE_CACHES }}
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
       - name: Build the AppImage
         env:
@@ -359,7 +372,7 @@ jobs:
           name: vytty-linux
           path: dist/Vytty-*.AppImage
           if-no-files-found: error
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || 14 }}
+          retention-days: ${{ !startsWith(github.ref, 'refs/tags/v') && '14' || '' }}
 
   release:
     needs: [main-tests, test, e2e-windows, windows, linux]
