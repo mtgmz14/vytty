@@ -244,3 +244,74 @@ async fn openssh_legacy_algorithms() {
     let _ = std::fs::remove_dir_all(dir);
     drop(srv);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_folder_sync() {
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, dir) = manager();
+    // The "server" folder (sshd runs here as the same user) and the local one.
+    let remote = dir.join("server-out");
+    let local = dir.join("local-copy");
+    std::fs::create_dir_all(remote.join("sub")).unwrap();
+    std::fs::write(remote.join("report.md"), "# first").unwrap();
+    std::fs::write(remote.join("sub/data.csv"), "a,b\n1,2\n").unwrap();
+    std::fs::create_dir_all(remote.join("node_modules")).unwrap();
+    std::fs::write(remote.join("node_modules/skip.js"), "x").unwrap();
+    let job = json!({ "id": "j1", "spec": { "session": session(srv.port, false, json!([])) }, "remote": remote, "local": local,
+                      "exclude": "node_modules; *.tmp", "mirrorDeletes": true });
+    mgr.sync_start(&job).unwrap();
+    let read = |p: &str| std::fs::read_to_string(local.join(p)).ok();
+    let wait_for = |what: &'static str, f: Box<dyn Fn() -> bool + Send>| async move {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let l = local.clone();
+    wait_for("the first copy", Box::new(move || std::fs::read_to_string(l.join("sub/data.csv")).is_ok() && l.join("report.md").exists())).await;
+    assert_eq!(read("report.md").as_deref(), Some("# first"));
+    assert!(!local.join("node_modules").exists(), "excluded folder");
+    let mode = rec.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        vytty_core::events::Event::SyncStatus { id, s } if id == "j1" => Some(s["message"].as_str().unwrap_or("").to_string()),
+        _ => None,
+    });
+    eprintln!("sync mode: {mode:?}");
+
+    // New and changed files arrive on their own.
+    std::fs::write(remote.join("summary.txt"), "done").unwrap();
+    std::fs::write(remote.join("report.md"), "# second version").unwrap();
+    std::fs::write(remote.join("scratch.tmp"), "skip").unwrap();
+    let l = local.clone();
+    wait_for("the changes", Box::new(move || {
+        std::fs::read_to_string(l.join("summary.txt")).ok().as_deref() == Some("done") && std::fs::read_to_string(l.join("report.md")).ok().as_deref() == Some("# second version")
+    }))
+    .await;
+    assert!(!local.join("scratch.tmp").exists());
+
+    // A local edit is kept as a copy when the server version changes again.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(local.join("summary.txt"), "edited here").unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(remote.join("summary.txt"), "server again").unwrap();
+    let l = local.clone();
+    wait_for("the server version", Box::new(move || std::fs::read_to_string(l.join("summary.txt")).ok().as_deref() == Some("server again"))).await;
+    let kept: Vec<String> = std::fs::read_dir(&local).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("summary (local ")).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(std::fs::read_to_string(local.join(&kept[0])).unwrap(), "edited here");
+
+    // Deleted on the server -> deleted here (it was not changed here).
+    std::fs::remove_dir_all(remote.join("sub")).unwrap();
+    let l = local.clone();
+    wait_for("the deletion", Box::new(move || !l.join("sub").exists())).await;
+    assert!(local.join("report.md").exists());
+
+    mgr.sync_stop("j1");
+    assert!(std::fs::read_dir(&local).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".vytty-part")));
+    let _ = std::fs::remove_dir_all(dir);
+    drop(srv);
+}

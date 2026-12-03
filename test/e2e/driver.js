@@ -166,6 +166,31 @@
     checkAlignment('ssh tab + status bar');
     await shot('03-ssh');
 
+    step = 'folder sync';
+    App.emit('show-panel', 'sync');
+    await wait(150);
+    checkAlignment('sync panel (empty)');
+    App.Sync.add({ sessionId: 's-ssh', remote: '~/claude-out' });
+    await until(() => document.querySelector('.modal select') && document.querySelectorAll('.modal input[type=text]').length === 3, 'the sync dialog');
+    const [, localDir] = document.querySelectorAll('.modal input[type=text]');
+    localDir.value = E.platform === 'win32' ? 'C:\\vytty-e2e-sync' : '/tmp/vytty-e2e-sync';
+    await wait(400);
+    checkAlignment('sync dialog');
+    await shot('07-sync-dialog');
+    document.querySelector('.modal .btn.primary').click();
+    await until(() => document.querySelector('#panel-sync .sync-row'), 'the sync row');
+    // The test server has no SFTP: the background connection logs in with the
+    // saved password and then reports the error (and retries).
+    await until(() => /retrying/.test(document.querySelector('#panel-sync .sync-row .state').textContent), 'the sync state', 15000);
+    eq(App.settings.folderSync.length, 1, 'sync job saved');
+    await wait(100);
+    checkAlignment('sync panel');
+    await shot('08-sync-panel');
+    await vytty.sync.remove(App.settings.folderSync[0].id);
+    App.settings.folderSync = [];
+    await App.saveSettings();
+    App.emit('show-panel', 'sessions');
+
     step = 'find bar and menus';
     App.emit('find');
     await wait(200);

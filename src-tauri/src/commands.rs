@@ -197,6 +197,25 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         // ----------------------------------------------------------- SFTP
         "sftp" => st.mgr.sftp_op(&a_s(0), &a_s(1), &a(2)).await?,
         "sftp:terminalCwd" => json!(st.mgr.terminal_cwd(&a_s(0)).await.ok().flatten()),
+
+        // ------------------------------------------------------ folder sync
+        "sync:start" => {
+            st.mgr.sync_start(&a(0))?;
+            Value::Null
+        }
+        "sync:stop" => {
+            st.mgr.sync_stop(&a_s(0));
+            Value::Null
+        }
+        "sync:remove" => {
+            st.mgr.sync_remove(&a_s(0));
+            Value::Null
+        }
+        "sync:states" => st.mgr.sync_states(),
+        "sync:pickLocal" => {
+            let dir = Some(a_s(0)).filter(|d| !d.is_empty()).map(PathBuf::from);
+            json!(dialogs::open_dir(window, Opts { title: Some("Folder on this computer".into()), directory: dir, ..Default::default() }).await.map(|p| p.to_string_lossy().to_string()))
+        }
         "sftp:download" => {
             let o = Opts { file_name: Some(a_s(2)), ..Default::default() };
             let Some(file) = dialogs::save_file(window, o).await else { return Ok(Value::Null) };

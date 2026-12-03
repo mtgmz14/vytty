@@ -7,6 +7,7 @@ pub mod local;
 pub mod serial;
 pub mod sftp;
 pub mod ssh;
+pub mod sync;
 pub mod telnet;
 
 use crate::events::{Event, Ui};
@@ -51,6 +52,8 @@ pub struct Conn {
     /// SSH: the client, for SFTP and port forwards.
     pub ssh: Mutex<Option<ssh::Client>>,
     pub sftp: tokio::sync::Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
+    /// No terminal: the connection only serves SFTP (folder sync).
+    pub headless: bool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     kill: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
@@ -120,11 +123,13 @@ pub struct Manager {
     pub logger: Arc<Logger>,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
     pub(crate) drag_cache: DragCache,
+    pub(crate) syncs: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    pub(crate) syncs_state: Mutex<HashMap<String, Value>>,
 }
 
 impl Manager {
     pub fn new(ui: Arc<Ui>, store: Arc<Store>, vault: Arc<Vault>, settings: Arc<RwLock<Value>>, logger: Arc<Logger>) -> Arc<Self> {
-        Arc::new(Manager { ui, store, vault, settings, logger, conns: Mutex::new(HashMap::new()), drag_cache: Mutex::new(HashMap::new()) })
+        Arc::new(Manager { ui, store, vault, settings, logger, conns: Mutex::new(HashMap::new()), drag_cache: Mutex::new(HashMap::new()), syncs: Mutex::new(HashMap::new()), syncs_state: Mutex::new(HashMap::new()) })
     }
 
     pub fn setting(&self, path: &[&str]) -> Value {
@@ -202,6 +207,7 @@ impl Manager {
             closed: AtomicBool::new(false),
             ssh: Mutex::new(None),
             sftp: tokio::sync::Mutex::new(None),
+            headless: spec.get("headless").and_then(|v| v.as_bool()).unwrap_or(false),
             tasks: Mutex::new(vec![]),
             kill: Mutex::new(vec![]),
         });
@@ -263,6 +269,9 @@ impl Manager {
     }
 
     pub fn close_all(&self) {
+        for (_, t) in self.syncs.lock().unwrap().drain() {
+            t.abort();
+        }
         let all: Vec<Arc<Conn>> = self.conns.lock().unwrap().values().cloned().collect();
         for c in all {
             let _ = c.out.send(Out::End("Application closed".into()));

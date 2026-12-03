@@ -42,7 +42,8 @@ pub static DEFAULT_SETTINGS: LazyLock<Value> = LazyLock::new(|| {
         "confirmCloseConnected": true,
         "sidebarWidth": 260,
         "sidebarVisible": true,
-        "snippets": []
+        "snippets": [],
+        "folderSync": []
     })
 });
 

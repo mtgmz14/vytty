@@ -271,6 +271,7 @@
       { label: 'Refresh', icon: 'refresh', action: () => open(t.sftp.cwd, { force: true }) },
       '-',
       { label: 'Copy path', icon: 'copy', action: () => vytty.clipboard.write(many ? sel.map((x) => join(t.sftp.cwd, x.name)).join('\n') : p) },
+      { label: 'Sync this folder to this computer…', icon: 'refresh', action: () => App.Sync.add({ sessionId: t.source.id, remote: e && e.isDir && !many ? p : t.sftp.cwd }) },
       { label: 'cd here in terminal', icon: 'terminal', action: () => { t.send(`cd '${(e && e.isDir ? p : t.sftp.cwd).replace(/'/g, "'\\''")}'\r`); t.focus(); } },
       e && !many ? { label: 'Rename…', icon: 'edit', shortcut: 'F2', action: () => rename(e) } : null,
       e ? { label: many ? `Delete ${sel.length} items` : 'Delete', icon: 'trash', danger: true, shortcut: 'Del', action: () => removeEntries(many ? sel : [e]) } : null,

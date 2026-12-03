@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.0 - 2026-12-03
+
+**Folder sync: server → this computer, as files appear**
+- New **Sync** panel in the sidebar: pick a saved SSH session, a folder on the server and a folder on this computer.
+  New and changed files there are copied here right away - for example the reports and files Claude Code writes on
+  a server, build output or logs. Also from the SFTP panel: right-click → *Sync this folder to this computer…*.
+- Each sync keeps its own background connection (no terminal, no session log) with the session's saved login, so no
+  tab has to stay open; it starts with Vytty and reconnects on its own.
+- Changes are noticed instantly when the server has `inotifywait` (package `inotify-tools`), otherwise the folder is
+  checked every 2 seconds. Files are downloaded to a temporary name and renamed when complete, with the server's
+  modification time.
+- Nothing is lost here: a file changed on this computer is kept as `name (local <time>).ext` before the server version
+  replaces it, and deletions are mirrored only when you tick the option, and only for files nobody changed here.
+- Skip list (default `.git; node_modules; __pycache__; .venv; *.swp; *~`), pause / resume, open the local folder.
+
+**Fixes**
+- SFTP on a server that does not offer it (network gear, restricted accounts) now fails at once with "The server
+  does not offer SFTP" instead of waiting without end.
+
 ## 0.12.0 - 2026-12-01
 
 **Vault: enter the master password once**

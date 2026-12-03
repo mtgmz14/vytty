@@ -40,6 +40,7 @@
     dot: '<circle cx="12" cy="12" r="4" fill="currentColor"/>',
     key: '<circle cx="8" cy="15" r="4"/>' + P('M10.8 12.2L20 3M16 7l3 3M14 9l2 2'),
     play: P('M6 4l14 8-14 8z'),
+    pause: P('M8 5v14M16 5v14'),
     logs: P('M4 4h16v16H4zM8 8h8M8 12h8M8 16h5'),
     more: '<circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/>',
     info: '<circle cx="12" cy="12" r="9"/>' + P('M12 8h.01M11 12h1v5h1'),

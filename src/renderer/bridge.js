@@ -46,6 +46,7 @@
       case 'sftpProgress': fire('sftp:progress', ev.id, ev.p); break;
       case 'sftpError': fire('sftp:error', ev.message); break;
       case 'dragResult': fire('sftp:dragResult', ev.r); break;
+      case 'syncStatus': fire('sync:status', ev.id, ev.s); break;
       case 'updateProgress': fire('update:progress', ev.got, ev.total, ev.phase); break;
       case 'prompt': fire('prompt', ev.reqId, ev.kind, ev.payload); break;
       case 'openUrl': fire('app:open-url', ev.list); break;
@@ -159,6 +160,14 @@
       onDragResult: (fn) => on('sftp:dragResult', fn),
       onError: (fn) => on('sftp:error', fn),
       onProgress: (fn) => on('sftp:progress', fn),
+    },
+    sync: {
+      start: (job) => call('sync:start', job),
+      stop: (id) => call('sync:stop', id),
+      remove: (id) => call('sync:remove', id),
+      states: () => call('sync:states'),
+      pickLocal: (start) => call('sync:pickLocal', start || ''),
+      onStatus: (fn) => on('sync:status', fn),
     },
     clipboard: {
       read: () => call('clipboard:read'),

@@ -255,7 +255,7 @@
   // ------------------------------------------------------ side panels
   function initSidePanels() {
     const nav = $('#side-tabs');
-    const panels = [['sessions', 'Sessions', 'server'], ['sftp', 'SFTP', 'folder'], ['snippets', 'Snippets', 'code']];
+    const panels = [['sessions', 'Sessions', 'server'], ['sftp', 'SFTP', 'folder'], ['snippets', 'Snippets', 'code'], ['sync', 'Sync', 'refresh']];
     const show = (name) => {
       for (const b of nav.children) b.classList.toggle('active', b.dataset.p === name);
       for (const p of $$('.side-panel')) p.classList.toggle('active', p.dataset.panel === name);
@@ -279,6 +279,7 @@
     App.Tabs.init();
     App.Sftp.init();
     App.Snippets.init();
+    App.Sync.init();
     initSidePanels();
     App.emit('tab-changed', null);
     // The UI is usable: the main process may deliver ssh:// links now (and CI's
