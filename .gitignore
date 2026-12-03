@@ -8,3 +8,6 @@ Thumbs.db
 test/e2e/out/
 /target/
 /ui/
+
+# core dumps
+core.[0-9]*

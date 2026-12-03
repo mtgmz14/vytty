@@ -205,23 +205,164 @@ async fn decode_key(mgr: &Arc<Manager>, session: &Value, secret: &Obj, text: &st
     }
 }
 
-async fn connect_agent() -> Option<russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>> {
-    #[cfg(unix)]
-    {
-        russh::keys::agent::client::AgentClient::connect_env().await.ok().map(|a| a.dynamic())
+type DynAgent = russh::keys::agent::client::AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>>;
+
+#[cfg(windows)]
+const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+/// Where an SSH agent may be listening, in the order they are tried.
+enum AgentPlace {
+    /// SSH_AUTH_SOCK: a Unix socket, on Windows a named pipe.
+    Env(String),
+    /// The OpenSSH agent built into Windows (service "ssh-agent").
+    #[cfg(windows)]
+    OpenSsh,
+    #[cfg(windows)]
+    Pageant,
+}
+
+impl AgentPlace {
+    fn label(&self) -> String {
+        match self {
+            AgentPlace::Env(p) => format!("SSH agent at {p} (SSH_AUTH_SOCK)"),
+            #[cfg(windows)]
+            AgentPlace::OpenSsh => format!("OpenSSH agent ({OPENSSH_PIPE})"),
+            #[cfg(windows)]
+            AgentPlace::Pageant => "Pageant".into(),
+        }
+    }
+
+    async fn connect(&self) -> Result<DynAgent> {
+        use russh::keys::agent::client::AgentClient;
+        Ok(match self {
+            #[cfg(unix)]
+            AgentPlace::Env(p) => AgentClient::connect_uds(p).await?.dynamic(),
+            #[cfg(windows)]
+            AgentPlace::Env(p) => AgentClient::connect_named_pipe(p).await?.dynamic(),
+            #[cfg(windows)]
+            AgentPlace::OpenSsh => AgentClient::connect_named_pipe(OPENSSH_PIPE).await?.dynamic(),
+            // Never fails by itself (Pageant is only looked for on the first
+            // request), which is why it is tried last.
+            #[cfg(windows)]
+            AgentPlace::Pageant => AgentClient::connect_pageant().await?.dynamic(),
+        })
+    }
+}
+
+fn agent_places() -> Vec<AgentPlace> {
+    let mut v = vec![];
+    let env = std::env::var("SSH_AUTH_SOCK").ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+    #[cfg(windows)]
+    let env_is_openssh = env.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(OPENSSH_PIPE));
+    if let Some(e) = env {
+        v.push(AgentPlace::Env(e));
     }
     #[cfg(windows)]
     {
-        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-            if let Ok(a) = russh::keys::agent::client::AgentClient::connect_named_pipe(sock).await {
-                return Some(a.dynamic());
+        if !env_is_openssh {
+            v.push(AgentPlace::OpenSsh);
+        }
+        v.push(AgentPlace::Pageant);
+    }
+    v
+}
+
+/// "not running" for a missing socket / pipe, otherwise the error itself.
+fn agent_error(e: &anyhow::Error) -> String {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).or_else(|| match e.downcast_ref::<russh::keys::Error>() {
+        Some(russh::keys::Error::IO(io)) => Some(io),
+        _ => None,
+    });
+    match io.map(|i| i.kind()) {
+        Some(std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => "not running".into(),
+        Some(std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe) => "not running or not answering".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// An agent that offered keys.
+pub struct FoundAgent {
+    pub label: String,
+    pub agent: DynAgent,
+    pub keys: Vec<(russh::keys::PublicKey, String)>,
+}
+
+/// Every reachable SSH agent with keys, and a line for each one that was
+/// missing, empty or failed.
+pub async fn find_agents() -> (Vec<FoundAgent>, Vec<String>) {
+    let mut found = vec![];
+    let mut notes = vec![];
+    for place in agent_places() {
+        let label = place.label();
+        let mut agent = match tokio::time::timeout(Duration::from_secs(5), place.connect()).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(e)) => {
+                notes.push(format!("{label}: {}", agent_error(&e)));
+                continue;
+            }
+            Err(_) => {
+                notes.push(format!("{label}: no answer"));
+                continue;
+            }
+        };
+        let ids = match tokio::time::timeout(Duration::from_secs(5), agent.request_identities()).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => {
+                notes.push(format!("{label}: {}", agent_error(&e.into())));
+                continue;
+            }
+            Err(_) => {
+                notes.push(format!("{label}: no answer"));
+                continue;
+            }
+        };
+        let keys: Vec<_> = ids
+            .into_iter()
+            .filter_map(|i| match i {
+                russh::keys::agent::AgentIdentity::PublicKey { key, comment } => Some((key, comment)),
+                _ => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            notes.push(format!("{label}: running, but holds no keys (ssh-add)"));
+            continue;
+        }
+        found.push(FoundAgent { label, agent, keys });
+    }
+    (found, notes)
+}
+
+fn key_name(k: &russh::keys::PublicKey, comment: &str) -> String {
+    let fp = k.fingerprint(HashAlg::Sha256);
+    if comment.is_empty() { format!("{} {fp}", k.algorithm()) } else { format!("{} {fp} ({comment})", k.algorithm()) }
+}
+
+/// Tries the keys of every SSH agent; Ok(None) when none was accepted.
+async fn agent_auth(h: &mut Handle<Handler>, user: &str, methods: &mut Vec<MethodKind>, notes: &mut Vec<String>) -> Result<Option<()>> {
+    let (found, mut problems) = find_agents().await;
+    notes.append(&mut problems);
+    if found.is_empty() {
+        return Ok(None);
+    }
+    for mut a in found {
+        for (pk, comment) in std::mem::take(&mut a.keys) {
+            let name = key_name(&pk, &comment);
+            let hash = rsa_hash(h, pk.algorithm().is_rsa()).await;
+            match h.authenticate_publickey_with(user, pk, hash, &mut a.agent).await {
+                Ok(AuthResult::Success) => return Ok(Some(())),
+                Ok(AuthResult::Failure { remaining_methods, .. }) => {
+                    notes.push(format!("{}: key {name} was not accepted by the server", a.label));
+                    *methods = remaining_methods.to_vec();
+                    if !allows(methods, MethodKind::PublicKey) {
+                        return Ok(None);
+                    }
+                }
+                Err(russh::AgentAuthError::Send(e)) => return Err(anyhow!("Connection lost during authentication ({e})")),
+                Err(russh::AgentAuthError::Key(e)) => notes.push(format!("{}: could not sign with {name}: {e}", a.label)),
             }
         }
-        if let Ok(a) = russh::keys::agent::client::AgentClient::connect_pageant().await {
-            return Some(a.dynamic());
-        }
-        russh::keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await.ok().map(|a| a.dynamic())
     }
+    Ok(None)
 }
 
 fn allows(methods: &[MethodKind], m: MethodKind) -> bool {
@@ -247,6 +388,7 @@ async fn ask_password(cx: &AuthCtx<'_>, sid: &str, label: String) -> Option<Stri
 
 struct AuthCtx<'a> {
     mgr: &'a Arc<Manager>,
+    conn: &'a Conn,
     pause: &'a Pause,
     session: &'a Value,
     host: &'a str,
@@ -271,20 +413,16 @@ async fn authenticate(h: &mut Handle<Handler>, cx: AuthCtx<'_>, secret: &Obj, ke
         }
     }
     if truthy(cx.session.get("useAgent")) && allows(&methods, MethodKind::PublicKey) {
-        if let Some(mut agent) = connect_agent().await {
-            for ident in agent.request_identities().await.unwrap_or_default() {
-                let pk = match ident {
-                    russh::keys::agent::AgentIdentity::PublicKey { key, .. } => key,
-                    _ => continue,
-                };
-                let hash = rsa_hash(h, pk.algorithm().is_rsa()).await;
-                if let Ok(r) = h.authenticate_publickey_with(user, pk, hash, &mut agent).await {
-                    match r {
-                        AuthResult::Success => return Ok(()),
-                        AuthResult::Failure { remaining_methods, .. } => methods = remaining_methods.to_vec(),
-                    }
-                }
-            }
+        let mut notes = vec![];
+        if agent_auth(h, user, &mut methods, &mut notes).await?.is_some() {
+            return Ok(());
+        }
+        // Say why the agent did not log in (in the terminal and the session log).
+        if notes.is_empty() {
+            notes.push("no SSH agent found".into());
+        }
+        for n in notes {
+            cx.conn.note(format!("\x1b[33m[Vytty] SSH agent - {n}\x1b[0m\r\n"));
         }
     }
     let mut password = s(secret.get("password"));
@@ -370,7 +508,7 @@ pub async fn connect_client(mgr: &Arc<Manager>, conn: &Arc<Conn>, session: &Valu
             Some(st) => russh::client::connect_stream(cfg, st, handler).await?,
             None => russh::client::connect(cfg, (host.as_str(), port), handler).await?,
         };
-        authenticate(&mut h, AuthCtx { mgr, pause: &pause, session, host: &host, username: &username }, secret, key).await?;
+        authenticate(&mut h, AuthCtx { mgr, conn, pause: &pause, session, host: &host, username: &username }, secret, key).await?;
         Ok::<_, anyhow::Error>(h)
     };
     tokio::select! {
@@ -555,4 +693,26 @@ async fn socks5(handle: Arc<Handle<Handler>>, mut sock: tokio::net::TcpStream) -
         }
     }
     Ok(())
+}
+
+/// CI on Windows starts the OpenSSH agent service with one key (no Pageant)
+/// and sets VYTTY_EXPECT_SSH_AGENT; Vytty must find it and sign with it.
+#[cfg(all(test, windows))]
+mod windows_agent {
+    #[tokio::test]
+    async fn openssh_agent_found_and_signs() {
+        if std::env::var_os("VYTTY_EXPECT_SSH_AGENT").is_none() {
+            eprintln!("VYTTY_EXPECT_SSH_AGENT not set - skipped");
+            return;
+        }
+        std::env::remove_var("SSH_AUTH_SOCK");
+        let (mut found, notes) = super::find_agents().await;
+        let a = found.iter_mut().find(|a| a.label.starts_with("OpenSSH agent")).unwrap_or_else(|| panic!("OpenSSH agent not found: {notes:?}"));
+        assert!(!a.keys.is_empty());
+        assert!(notes.iter().any(|n| n.starts_with("Pageant")), "Pageant is not running here: {notes:?}");
+        let (pk, _) = a.keys[0].clone();
+        let sig = a.agent.sign_request_signature(&pk, None, b"vytty agent test").await.expect("the agent signs");
+        assert!(!sig.as_bytes().is_empty());
+        assert_eq!(sig.algorithm().as_str(), pk.algorithm().as_str());
+    }
 }
