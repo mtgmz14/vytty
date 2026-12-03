@@ -66,14 +66,12 @@
       title: isNew ? 'Sync a server folder to this computer' : 'Edit folder sync',
       width: 560,
       body: [
-        el('p.muted', { text: 'New and changed files in the server folder are copied here as soon as they appear - for example the reports and files Claude Code writes. Vytty keeps its own background connection, so no tab has to stay open.' }),
         err,
         el('label.field', el('span', { text: 'SSH session' }), session),
-        el('label.field', el('span', { text: 'Folder on the server' }), remote, el('span.hint', { text: '~ is your home folder on the server.' })),
+        el('label.field', { title: '~ is your home folder on the server.' }, el('span', { text: 'Folder on the server' }), remote),
         el('label.field', el('span', { text: 'Folder on this computer' }), el('div.input-row', local, browse)),
-        el('label.field', el('span', { text: 'Skip' }), exclude, el('span.hint', { text: 'File or folder names, separated by ";" - * and ? work.' })),
+        el('label.field', { title: 'File or folder names, separated by ";" - * and ? work.' }, el('span', { text: 'Skip' }), exclude),
         el('label.check', del, el('span', { text: 'Delete files here that were deleted on the server' })),
-        el('p.muted', { style: { fontSize: '12px' }, text: 'One direction: server → this computer. A file changed here is kept as "name (local <time>)" before the server version replaces it.' }),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: isNew ? 'Start syncing' : 'Save', value: 'ok', primary: true, validate: () => {
         const l = local.value.trim();
@@ -110,9 +108,7 @@
     if (!scroll) return;
     const list = jobs();
     if (!list.length) {
-      scroll.replaceChildren(el('div.panel-empty',
-        'Mirror a folder on a server to this computer: files Claude Code (or anything else) writes there show up here right away.',
-        el('br'), el('button.btn.small.primary', { on: { click: () => edit() } }, icon('plus', 14), 'Sync a folder…')));
+      scroll.replaceChildren(el('div.panel-empty', el('button.btn.small.primary', { on: { click: () => edit() } }, icon('plus', 14), 'Sync a folder…')));
       return;
     }
     scroll.replaceChildren(...list.map((j) => {
@@ -149,7 +145,7 @@
 
   function init() {
     $('#panel-sync').append(
-      el('div.panel-head', el('span.muted', { text: 'Server folders mirrored here', style: { flex: 1, fontSize: '12px', paddingLeft: '4px' } }),
+      el('div.panel-head', el('span', { style: { flex: 1 } }),
         el('button.icon-btn', { title: 'Sync a folder…', on: { click: () => edit() } }, icon('plus'))),
       el('div.panel-scroll'));
     vytty.sync.onStatus((id, s) => {

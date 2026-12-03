@@ -7,7 +7,7 @@
 <p align="center">
   <b>A portable, minimal terminal for network and Linux work.</b><br>
   SSH · Telnet · Serial · Local shells · SFTP · Encrypted password vault · Daily logs · Cisco / Nexus / Linux highlighting<br>
-  Imports from MobaXterm, PuTTY, SecureCRT, mRemoteNG and OpenSSH · NetBox sync · Verified updates
+  Imports from MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby and OpenSSH · NetBox sync · Verified updates
 </p>
 
 <p align="center">
@@ -40,7 +40,8 @@ small portable executable written in Rust: no installer, no registry, nothing un
 
 **Integrations**
 - **Import** sessions from **MobaXterm**, **PuTTY / KiTTY** (`.reg` export), **SecureCRT** (XML export or the session
-  folder), **mRemoteNG** (`confCons.xml`, passwords included), **OpenSSH** `~/.ssh/config` (ProxyJump, forwards) and
+  folder), **mRemoteNG** (`confCons.xml`, passwords included), **Tabby** (`config.yaml`: profiles, groups, vault
+  passwords and keys, terminal settings and colours), **OpenSSH** `~/.ssh/config` (ProxyJump, forwards) and
   **CSV** (Excel, CMDB / IPAM exports). Importing the same file twice does not duplicate anything
 - **Export** to an OpenSSH config, CSV and an **Ansible** inventory (groups from folders, `ansible_network_os` from
   the highlighting profile)
@@ -146,7 +147,7 @@ scanners may flag a new release. Since 0.11 there is no self-extracting launcher
 [docs/PODPISYWANIE.md](docs/PODPISYWANIE.md) (Polish) for what triggers these alarms, free signing options and what to
 send to your security team.
 
-## Migrating from MobaXterm, PuTTY, SecureCRT, mRemoteNG
+## Migrating from MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby
 
 **Settings → Import / export → Import from other tools** reads:
 - **PuTTY / KiTTY**: `reg export HKCU\Software\SimonTatham\PuTTY\Sessions putty.reg` (KiTTY:
@@ -155,6 +156,9 @@ send to your security team.
   (`%APPDATA%\VanDyke\Config\Sessions`)
 - **mRemoteNG**: `confCons.xml` (usually `%APPDATA%\mRemoteNG`); its passwords go into Vytty's vault (a protected
   file asks for its master password)
+- **Tabby**: `config.yaml` (`%APPDATA%\tabby`, `~/.config/tabby` on Linux) - profiles, groups, jump hosts, forwards;
+  passwords and keys from Tabby's vault (asks for its passphrase) or the Windows Credential Manager; optionally the
+  terminal settings and the colour scheme
 - **OpenSSH**: `~/.ssh/config` - `Host *` defaults, `ProxyJump` (as a jump host), `LocalForward` / `DynamicForward`
 - **CSV**: a header row with any of `name, host, port, protocol, username, folder, notes, key, serial, baud, platform`
 
@@ -181,7 +185,7 @@ In MobaXterm, right-click **User sessions → Export all sessions to file** (or 
 | `Ctrl+Shift+M` | Toggle multi-exec |
 | `Ctrl+Shift+R` | Reconnect |
 | `Ctrl+Shift+L` | Clear scrollback |
-| `Ctrl+Shift+B` | Toggle sidebar |
+| `Ctrl+Shift+B` | Show / hide the side panel (also the button next to the logo) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 | `Ctrl+,` | Settings |
 | `F11` | Full screen |
@@ -252,7 +256,8 @@ podążający za `cd` w terminalu, synchronizacja folderów (pliki, które np. C
 trafiają do folderu na Windows), sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,
 bez skryptów pomocniczych, tryb „tylko powiadamiaj” dla komputerów służbowych). Import sesji z MobaXterm, PuTTY,
-SecureCRT, mRemoteNG, `~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja
+SecureCRT, mRemoteNG, Tabby (profile, grupy, hasła i klucze z sejfu Tabby, ustawienia terminala i kolory),
+`~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja
 z NetBoxem, obsługa linków `ssh://` / `telnet://` i „Otwórz w…” (WinSCP, PuTTY, RDP...). Od wersji 0.11 całość jest
 napisana w Ruście (Tauri 2): na Windows to jeden mały plik `.exe`, bez instalatora i bez rozpakowywania. Wszystkie dane
 są w folderze `VyttyData` obok programu. Audyt wersji 0.10: [docs/AUDYT-0.10.0.md](docs/AUDYT-0.10.0.md),

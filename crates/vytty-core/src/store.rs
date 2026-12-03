@@ -43,7 +43,8 @@ pub static DEFAULT_SETTINGS: LazyLock<Value> = LazyLock::new(|| {
         "sidebarWidth": 260,
         "sidebarVisible": true,
         "snippets": [],
-        "folderSync": []
+        "folderSync": [],
+        "customTheme": {}
     })
 });
 

@@ -26,7 +26,12 @@
     on(name, fn) { (listeners[name] = listeners[name] || []).push(fn); },
     emit(name, ...args) { for (const fn of listeners[name] || []) { try { fn(...args); } catch (e) { console.error(e); } } },
 
-    get theme() { return VYTTY_THEMES[App.settings.theme] || VYTTY_THEMES.graphite; },
+    // Built-in themes plus one imported from another program (Tabby).
+    get themes() {
+      const c = App.settings.customTheme;
+      return c && c.ui && c.term && c.name ? { ...VYTTY_THEMES, custom: c } : VYTTY_THEMES;
+    },
+    get theme() { return App.themes[App.settings.theme] || VYTTY_THEMES.graphite; },
 
     async saveSettings() {
       // Keep the same object: dialogs hold references into it.
@@ -110,7 +115,7 @@
         ...Object.entries(UI_STYLES).map(([id, st]) => ({ label: st.name, checked: (App.settings.uiStyle || 'minimal') === id, action: () => App.setStyle(id) })),
         '-',
         { header: 'Colours' },
-        ...Object.entries(VYTTY_THEMES).map(([id, th]) => ({ label: th.name, checked: App.settings.theme === id, action: () => App.setTheme(id) })),
+        ...Object.entries(App.themes).map(([id, th]) => ({ label: th.name, checked: App.settings.theme === id, action: () => App.setTheme(id) })),
       ];
     },
 
@@ -134,6 +139,12 @@
   function buildTitlebar() {
     $('.qc-icon').append(icon('zap', 14));
     $('#titlebar .brand-mark').innerHTML = BRAND_SVG;
+    // Show / hide the side panel (Sessions, SFTP, Snippets, Sync).
+    const sideBtn = el('button.icon-btn#btn-sidebar', { on: { click: () => App.toggleSidebar() } }, icon('sidebar'));
+    const paintSide = () => { sideBtn.title = `${App.settings.sidebarVisible ? 'Hide' : 'Show'} the side panel (Ctrl+Shift+B)`; };
+    $('#titlebar .brand').after(sideBtn);
+    App.on('layout', paintSide);
+    App.on('settings', paintSide);
     const tb = $('#toolbar');
     const btn = (name, title, onClick, id) => el('button.icon-btn', { title, id, on: { click: onClick } }, icon(name));
     tb.append(
@@ -259,7 +270,7 @@
           K('Ctrl+Shift+T', 'Duplicate tab'), K('Ctrl+Shift+W', 'Close tab'), K('Ctrl+Tab', 'Next tab'),
           K('Alt+1…9', 'Go to tab'), K('Ctrl+Shift+F', 'Find in terminal'), K('Ctrl+Shift+M', 'Multi-exec'),
           K('Ctrl+Shift+R', 'Reconnect'), K('Ctrl+Shift+C', 'Copy'), K('Ctrl+Shift+V', 'Paste'),
-          K('Ctrl+Shift+B', 'Toggle sidebar'), K('Ctrl+Shift+L', 'Clear scrollback'), K('F11', 'Full screen')))));
+          K('Ctrl+Shift+B', 'Show / hide the side panel'), K('Ctrl+Shift+L', 'Clear scrollback'), K('F11', 'Full screen')))));
   }
   App.renderWelcome = renderWelcome;
   App.on('tree', () => { if (!App.tabs.length) renderWelcome(); });
@@ -271,6 +282,7 @@
     const root = document.documentElement;
     root.style.setProperty('--sidebar-w', `${App.settings.sidebarWidth || 260}px`);
     $('#sidebar').classList.toggle('collapsed', !App.settings.sidebarVisible);
+    App.emit('layout');
     r.addEventListener('mousedown', (e) => {
       e.preventDefault();
       r.classList.add('drag');

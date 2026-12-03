@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.14.0 - 2026-12-03
+
+**Import from Tabby: sessions and settings**
+- **Settings → Import / export → Tabby…** reads Tabby's `config.yaml` (`%APPDATA%\tabby` on Windows,
+  `~/.config/tabby` on Linux): SSH, Telnet, Serial and local-shell profiles, groups as folders (nested groups too),
+  jump hosts, local and dynamic port forwards, private keys, legacy algorithms and Tabby's profile and group defaults.
+  Built-in profiles and saved layouts are skipped.
+- Passwords come along: from Tabby's vault (Vytty asks for its passphrase; private keys stored in the vault go into
+  Vytty's vault, with their passphrases) or, without a vault, from the Windows Credential Manager where Tabby keeps
+  them. A config encrypted as a whole by Tabby is opened with the same passphrase.
+- Tabby's terminal settings can be applied in the same step: font, size, cursor, blink, copy on select, right and
+  middle click, bell, scrollback, multi-line paste warning, word separators and the colour scheme (as a new theme).
+
+**Side panel**
+- A button next to the Vytty logo hides or shows the side panel (Sessions, SFTP, Snippets, Sync); `Ctrl+Shift+B`
+  still works.
+
+**Less text**
+- Feature descriptions next to buttons and panels are gone (Sync, Snippets, SFTP, Settings, Credentials);
+  hints for form fields show when you point at them.
+
 ## 0.13.0 - 2026-12-03
 
 **Folder sync: server → this computer, as files appear**

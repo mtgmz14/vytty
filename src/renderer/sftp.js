@@ -127,7 +127,7 @@
       pathInput.disabled = true;
       listEl.replaceChildren(el('div.panel-empty', t && t.source.protocol === 'ssh'
         ? 'Waiting for the SSH connection…'
-        : 'Open an SSH session to browse its files here.'));
+        : 'No SSH session'));
       return;
     }
     const st = stateOf(t);
@@ -149,7 +149,7 @@
       }, icon(e.isDir ? 'folder' : e.isLink ? 'link' : 'file', 14), el('span.name', { text: e.name }), el('span.size', { text: e.isDir ? '' : fmtSize(e.size) }));
       frag.append(row);
     }
-    if (!cached.entries.length) frag.append(el('div.panel-empty', { text: 'Empty directory - drop files here to upload' }));
+    if (!cached.entries.length) frag.append(el('div.panel-empty', { text: 'Empty folder' }));
     listEl.replaceChildren(frag);
   }
 
@@ -460,8 +460,7 @@
         b('upload', 'Upload files…', async () => upload(await vytty.sftp.pickUpload(false))),
         b('folderPlus', 'New folder', mkdir)),
       el('div.sftp-path', pathInput),
-      listEl,
-      el('div.sftp-hint', { text: 'Drag files in to upload, drag out to download' }));
+      listEl);
     bindList();
 
     vytty.sftp.onProgress((_id, p) => App.setTransfer(p));

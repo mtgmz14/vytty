@@ -105,7 +105,6 @@
     });
     out.push(
       el('h4', { text: 'NetBox' }),
-      el('p.muted', { text: 'Creates a session for every device (and optionally VM) in NetBox, in folders by site and role. Syncing again updates them; your own changes to credentials, colours and logging are kept.' }),
       field('NetBox URL', text('integrations.netbox.url', { placeholder: 'https://netbox.example.com' })),
       field('API token', token, 'Stored encrypted in the vault, never in settings.json.'),
       el('div.field-row',
@@ -146,7 +145,6 @@
     refreshLinks();
     out.push(
       el('h4', { text: 'ssh:// and telnet:// links' }),
-      el('p.muted', { text: 'Clicking an ssh:// or telnet:// link (in NetBox, Zabbix, LibreNMS, a wiki...) opens a tab in Vytty - the saved session for that host if there is one. Links only open connections; they cannot run commands.' }),
       linkInfo, el('div.btn-row', linkBtn));
 
     // ---------------------------------------------------- external tools
@@ -163,7 +161,7 @@
         const browse = el('button.icon-btn', { type: 'button', title: 'Browse…', disabled: t.type === 'url', on: { click: async () => { const p = await vytty.dialog.openFile({ title: 'Program' }); if (p) { prog.value = p; upd(); } } } }, icon('folder', 14));
         const del = el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => { tools.splice(tools.indexOf(t), 1); saveTools(); renderTools(); } } }, icon('trash', 14));
         return el('div.tool-row', name, prog, args, browse, del);
-      }) : [el('p.muted', { text: 'No tools yet. Add WinSCP, PuTTY, Remote Desktop, a web UI... and open them from a session\'s menu (Open with).' })]));
+      }) : [el('p.muted', { text: 'No tools yet.' })]));
     };
     renderTools();
     const addPreset = async (e) => {
@@ -197,11 +195,12 @@
     };
     const get = (path) => path.split('.').reduce((o, k) => (o ? o[k] : undefined), s);
 
-    const field = (label, control, hint) => el('label.field', el('span', { text: label }), control, hint ? el('span.hint', { text: hint }) : null);
+    // Hints show on hover only: no descriptions next to the controls.
+    const field = (label, control, hint) => el('label.field', hint ? { title: hint } : {}, el('span', { text: label }), control);
     const check = (path, label, hint) => {
       const cb = el('input', { type: 'checkbox', checked: !!get(path) });
       cb.addEventListener('change', () => set(path, cb.checked));
-      return el('label.check', cb, el('span', { text: label }), hint ? el('span.hint', { text: hint }) : null);
+      return el('label.check', hint ? { title: hint } : {}, cb, el('span', { text: label }));
     };
     const select = (path, options, cast = String) => {
       const sel = el('select.input', options.map(([v, l]) => el('option', { value: String(v), text: l })));
@@ -221,7 +220,7 @@
     // ----------------------------------------------------- appearance
     sections.Appearance = () => {
       const grid = el('div.theme-grid');
-      const paint = () => grid.replaceChildren(...Object.entries(VYTTY_THEMES).map(([id, th]) => el(`div.theme-card${s.theme === id ? '.sel' : ''}`, {
+      const paint = () => grid.replaceChildren(...Object.entries(App.themes).map(([id, th]) => el(`div.theme-card${s.theme === id ? '.sel' : ''}`, {
         on: { click: async () => { await App.setTheme(id); paint(); } },
       }, el('div.preview', { style: { background: th.term.background, color: th.term.foreground },
         html: `<span style="color:${th.term.green}">user@host</span>:<span style="color:${th.term.blue}">~</span>$ ls<br><span style="color:${th.term.cyan}">10.0.0.1</span> <span style="color:${th.term.red}">down</span> <span style="color:${th.term.green}">up</span>` }),
@@ -233,7 +232,6 @@
       return [
         el('h3', { text: 'Appearance' }),
         el('h4', { text: 'Interface' }), styles,
-        el('p.muted', { style: { marginTop: '-4px' }, text: (VYTTY_UI_STYLES[s.uiStyle] || VYTTY_UI_STYLES.minimal).desc }),
         el('h4', { text: 'Colours' }), grid,
         el('h4', { text: 'Terminal font' }),
         el('div.field-row',
@@ -326,8 +324,6 @@
         field('Keepalive interval (seconds, 0 = off)', num('ssh.keepaliveInterval', 0, 3600)),
         field('Connect timeout (ms)', num('ssh.readyTimeout', 3000, 120000))),
       check('ssh.legacyAlgorithms', 'Allow legacy algorithms by default', '(new sessions)'),
-      el('h4', { text: 'Known hosts' }),
-      el('p.muted', { text: 'Host key fingerprints are kept in known_hosts.json inside the data folder. A changed key always asks before connecting.' }),
     ];
 
     // ----------------------------------------------------------- vault
@@ -359,27 +355,22 @@
     sections['Import / export'] = () => {
       const IMPORTS = [
         ['mobaxterm', 'MobaXterm…'], ['putty', 'PuTTY / KiTTY (.reg)…'], ['securecrt', 'SecureCRT (XML)…'], ['securecrt-dir', 'SecureCRT session folder…'],
-        ['mremoteng', 'mRemoteNG…'], ['sshconfig', 'OpenSSH config…'], ['csv', 'CSV…'],
+        ['mremoteng', 'mRemoteNG…'], ['tabby', 'Tabby…'], ['sshconfig', 'OpenSSH config…'], ['csv', 'CSV…'],
       ];
-      const help = el('p.muted', { style: { fontSize: '12px', minHeight: '18px' }, text: 'Point at a button to see where to get the file.' });
       const importBtn = ([fmt, label]) => el('button.btn', {
-        type: 'button',
-        on: { click: () => App.Integrations.importFrom(fmt), mouseenter: () => { help.textContent = App.Integrations.HELP[fmt] || ''; } },
+        type: 'button', title: App.Integrations.HELP[fmt] || '',
+        on: { click: () => App.Integrations.importFrom(fmt) },
       }, label);
       return [
         el('h3', { text: 'Import / export' }),
         el('h4', { text: 'Vytty' }),
-        el('p.muted', { text: 'All folders, sessions and credentials as JSON. Passwords are included only when you give an export password (they are encrypted with it).' }),
         el('div.btn-row',
           el('button.btn', { type: 'button', on: { click: exportSessions } }, icon('download', 14), 'Export…'),
           el('button.btn', { type: 'button', on: { click: importSessions } }, icon('upload', 14), 'Import Vytty file…')),
         el('h4', { text: 'Import from other tools' }),
         el('div.btn-row', IMPORTS.map(importBtn)),
-        help,
-        el('div.notice', { text: 'MobaXterm, PuTTY and SecureCRT exports do not contain passwords. After importing, set one password per username (offered right away, or Settings → Credentials), paste passwords per host in bulk, or let Vytty save each one the first time you connect. mRemoteNG passwords are imported.' }),
         el('div.btn-row', el('button.btn', { type: 'button', on: { click: bulkPasswords } }, icon('key', 14), 'Add passwords in bulk…')),
         el('h4', { text: 'Export for other tools' }),
-        el('p.muted', { text: 'Passwords are never written to these files.' }),
         el('div.btn-row',
           el('button.btn', { type: 'button', on: { click: () => App.Integrations.exportAs('sshconfig') } }, 'OpenSSH config…'),
           el('button.btn', { type: 'button', on: { click: () => App.Integrations.exportAs('csv') } }, 'CSV (Excel)…'),
@@ -405,8 +396,7 @@
       el('div.kv', { style: { margin: '6px 0 12px' } },
         el('span.k', { text: 'Installation' }), el('span.v', { text: INSTALL_LABEL[App.info.install && App.info.install.mode] || 'Development copy' })),
       el('button.btn.small', { type: 'button', on: { click: () => App.checkUpdates(true) } }, icon('download', 12), 'Check for updates now'),
-      el('p.muted', { style: { marginTop: '16px' }, text: 'Vytty is portable: copy the executable together with the VyttyData folder to take all sessions, settings, the vault and logs with you.' }),
-      el('button.btn.small', { type: 'button', on: { click: () => vytty.win.devtools() } }, 'Developer tools'),
+      el('div', { style: { marginTop: '16px' } }, el('button.btn.small', { type: 'button', on: { click: () => vytty.win.devtools() } }, 'Developer tools')),
     ];
 
     const icons = { Appearance: 'palette', 'Mouse & clipboard': 'copy', Highlighting: 'code', Logging: 'logs', Connections: 'server', 'Vault & security': 'lock', Credentials: 'key', 'Import / export': 'download', Integrations: 'link', About: 'info' };
@@ -491,7 +481,6 @@
           el('span.k', { text: 'host  password' }), el('span.v', { text: 'matched by host' }),
           el('span.k', { text: 'name  password' }), el('span.v', { text: 'matched by session name' })),
         ta,
-        el('p.muted', { text: 'Passwords are stored in Vytty\'s encrypted vault. Nothing is sent anywhere.' }),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Apply', value: 'apply', primary: true }],
     });

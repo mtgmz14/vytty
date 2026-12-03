@@ -278,8 +278,9 @@
 
     const f = {};
     const input = (key, props = {}) => (f[key] = el('input.input', { type: 'text', value: s[key] ?? '', spellcheck: false, ...props }));
-    const field = (label, control, hint, cls = '') => el(`label.field${cls}`, el('span', { text: label }), control, hint ? el('span.hint', { text: hint }) : null);
-    const check = (key, label, hint) => el('label.check', (f[key] = el('input', { type: 'checkbox', checked: !!s[key] })), el('span', { text: label }), hint ? el('span.hint', { text: hint }) : null);
+    // Hints show on hover only: no descriptions next to the controls.
+    const field = (label, control, hint, cls = '') => el(`label.field${cls}`, hint ? { title: hint } : {}, el('span', { text: label }), control);
+    const check = (key, label, hint) => el('label.check', hint ? { title: hint } : {}, (f[key] = el('input', { type: 'checkbox', checked: !!s[key] })), el('span', { text: label }));
     const select = (key, options, value) => {
       const sel = el('select.input', options.map(([v, l]) => el('option', { value: v, text: l })));
       sel.value = String(value ?? s[key] ?? '');
@@ -337,7 +338,7 @@
     });
     pw.addEventListener('input', syncCred);
 
-    const keyInput = input('keyPath', { placeholder: 'C:\\Users\\me\\.ssh\\id_ed25519' });
+    const keyInput = input('keyPath', { placeholder: secret.privateKey ? 'Key stored in the vault' : 'C:\\Users\\me\\.ssh\\id_ed25519' });
     const browseKey = el('button.btn', { type: 'button', on: { click: async () => { const p = await vytty.dialog.openFile({ title: 'Select private key' }); if (p) keyInput.value = p; } } }, 'Browse');
 
     // serial ports

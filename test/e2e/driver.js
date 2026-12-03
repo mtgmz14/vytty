@@ -215,7 +215,33 @@
     eq({ a1: first.added, a2: second.added, s2: second.skipped, jumpOk: sw.jumpId === jump.id, path: App.folderPath(sw.folderId) }, { a1: 2, a2: 0, s2: 2, jumpOk: true, path: 'Imported / Core' }, 'import merge');
     ok(App.Tools.menuItems(App.session('s-ssh'))[0].submenu.some((x) => x && x.label === 'Ping'), 'tools menu');
     const formats = await vytty.sessions.importFormats();
-    ok(formats.length === 7 && formats.some((f) => f.id === 'mremoteng'), 'import formats from Rust');
+    ok(formats.length === 8 && formats.some((f) => f.id === 'mremoteng') && formats.some((f) => f.id === 'tabby'), 'import formats from Rust');
+
+    step = 'side panel toggle';
+    const sideBtn = document.querySelector('#btn-sidebar');
+    ok(sideBtn && /Hide/.test(sideBtn.title), 'side panel button');
+    sideBtn.click();
+    await wait(200);
+    ok(document.querySelector('#sidebar').classList.contains('collapsed') && App.settings.sidebarVisible === false && /Show/.test(sideBtn.title), 'side panel hidden');
+    checkAlignment('side panel hidden');
+    await shot('09-side-panel-hidden');
+    sideBtn.click();
+    await wait(200);
+    ok(!document.querySelector('#sidebar').classList.contains('collapsed') && App.settings.sidebarVisible === true, 'side panel shown again');
+
+    step = 'settings from Tabby';
+    const prevLook = { theme: App.settings.theme, fontSize: App.settings.fontSize, cursorStyle: App.settings.cursorStyle };
+    const term = { background: '#171717', foreground: '#cacaca', cursor: '#bbbbbb', cursorAccent: '#171717', selectionBackground: '#44444455',
+      black: '#000000', red: '#ff615a', green: '#b1e969', yellow: '#ebd99c', blue: '#5da9f6', magenta: '#e86aff', cyan: '#82fff7', white: '#dedacf',
+      brightBlack: '#313131', brightRed: '#f58c80', brightGreen: '#ddf88f', brightYellow: '#eee5b2', brightBlue: '#a5c7ff', brightMagenta: '#ddaaff', brightCyan: '#b7fff9', brightWhite: '#ffffff' };
+    const ui = { bg: '#171717', panel: '#1f1f1f', surface: '#262626', border: '#343434', text: '#cacaca', muted: '#717171', accent: '#a5c7ff', accentText: '#171717', danger: '#ff615a', ok: '#b1e969', warn: '#ebd99c' };
+    await App.Integrations.importSettings({ fontSize: 13, cursorStyle: 'bar', theme: 'custom', customTheme: { name: 'Night', dark: true, ui, term } }, 'Tabby');
+    eq([App.theme.name, App.settings.fontSize, getComputedStyle(document.documentElement).getPropertyValue('--bg').trim(), App.active ? App.active.term.options.cursorStyle : 'bar'],
+      ['Night', 13, '#171717', 'bar'], 'Tabby settings applied');
+    ok(App.themeMenuItems().some((x) => x && x.label === 'Night'), 'imported theme in the theme menu');
+    Object.assign(App.settings, prevLook);
+    App.applyTheme();
+    await App.saveSettings();
 
     step = 'netbox';
     await vytty.vault.set('integration:netbox', { token: 'e2e-token' });

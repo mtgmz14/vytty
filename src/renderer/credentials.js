@@ -46,7 +46,6 @@
           el('label.field', el('span', { text: 'Username' }), username),
           el('label.field', el('span', { text: 'Password' }), el('div.with-btn', password, show))),
         el('label.check', auto, el('span', { text: 'Use automatically for every session with this username' })),
-        el('p.muted', { style: { fontSize: '12px' }, text: 'Sessions can also pick this credential explicitly in their settings. A password saved in a session itself always wins.' }),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'save', primary: true, validate: () => {
         const msg = !username.value.trim() ? 'Username is required' : '';
@@ -84,7 +83,6 @@
       el('button.icon-btn', { type: 'button', title: 'Delete', on: { click: async () => { await remove(c); rerender(); } } }, icon('trash', 14))));
     return [
       el('h3', { text: 'Credentials' }),
-      el('p.muted', { text: 'Predefined username + password pairs, like MobaXterm user credentials. With "auto" on, every session whose username matches uses that password, so one entry covers all devices with the same login. Passwords are stored in the encrypted vault.' }),
       !App.vault.unlocked ? el('div.notice', { text: 'The vault is locked. Unlock it to add or edit credentials.' }) : null,
       rows.length ? el('div.cred-list', rows) : el('p.muted', { text: 'No credentials yet.' }),
       el('div', { style: { display: 'flex', gap: '8px', marginTop: '12px' } },
@@ -117,7 +115,6 @@
       title: 'Passwords per username',
       width: 540,
       body: [
-        el('p.muted', { text: 'Set one password for each login. Every session with that username will use it (you can still override it per session). Empty fields are skipped.' }),
         el('div.peruser-list', rows),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'save', primary: true }],
