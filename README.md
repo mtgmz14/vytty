@@ -97,6 +97,9 @@ small portable executable written in Rust: no installer, no registry, nothing un
     (drop onto a folder row to upload into that folder, or onto the terminal to upload to the current folder)
   - multi-select (Ctrl / Shift), recursive folder download, upload and delete, rename, new folder, "cd here"
   - keyboard: Enter, Backspace (parent folder), Delete, F2, F5, Ctrl+A
+- **Folder sync** (Sync panel): a folder on a server mirrored to a folder on this computer as files appear - e.g.
+  the reports Claude Code writes on a Linux box land in a Windows folder right away. Own background connection,
+  instant with `inotifywait` on the server (else every 2 s), local edits kept as copies, optional mirrored deletes
 - Snippets / macros: the list starts empty; add your own and send them with one click (`\n` = Enter, `\x03` = Ctrl+C)
 - Press **R** in a disconnected tab to reconnect
 - Find in scrollback (regex, match case), Ctrl+wheel zoom, clickable links (Ctrl+click)
@@ -245,7 +248,8 @@ Vytty to przenośny (portable) terminal SSH / Telnet / Serial dla sieciowców i 
 folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni Cisco Catalyst / Nexus / Linux, dzienne
 pliki logów per urządzenie (`hostname#RRRR-MM-DD.log` - wszystkie sesje na to samo urządzenie danego dnia dopisują
 się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, panel SFTP
-podążający za `cd` w terminalu, sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
+podążający za `cd` w terminalu, synchronizacja folderów (pliki, które np. Claude Code tworzy na serwerze, od razu
+trafiają do folderu na Windows), sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,
 bez skryptów pomocniczych, tryb „tylko powiadamiaj” dla komputerów służbowych). Import sesji z MobaXterm, PuTTY,
 SecureCRT, mRemoteNG, `~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja

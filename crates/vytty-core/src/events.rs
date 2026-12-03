@@ -16,6 +16,8 @@ pub enum Event {
     SftpProgress { id: String, p: Value },
     SftpError { message: String },
     DragResult { r: Value },
+    /// Folder sync job state: { state, message, files, last, ... }.
+    SyncStatus { id: String, s: Value },
     UpdateProgress { got: u64, total: u64, phase: String },
     #[serde(rename_all = "camelCase")]
     Prompt { req_id: u64, kind: String, payload: Value },

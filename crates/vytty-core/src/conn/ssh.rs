@@ -402,6 +402,19 @@ pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver
         return Ok(());
     }
     *conn.ssh.lock().unwrap() = Some(client.clone());
+    if conn.headless {
+        let _ = conn.out.send(Out::Status("connected", describe(&session)));
+        loop {
+            tokio::select! {
+                c = cmds.recv() => if c.is_none() { break },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => if client.handle.is_closed() {
+                    let _ = conn.out.send(Out::End("Connection lost".into()));
+                    break;
+                },
+            }
+        }
+        return Ok(());
+    }
 
     let ch = client.handle.channel_open_session().await?;
     let (cols, rows) = conn.size();

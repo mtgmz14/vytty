@@ -22,10 +22,25 @@ pub async fn session(conn: &Arc<Conn>) -> Result<Arc<SftpSession>> {
         return Ok(s.clone());
     }
     let client = conn.ssh.lock().unwrap().clone().ok_or_else(|| anyhow!("SFTP is available for connected SSH sessions only"))?;
-    let ch = client.handle.channel_open_session().await?;
+    let mut ch = client.handle.channel_open_session().await?;
     ch.request_subsystem(true, "sftp").await?;
+    // A server without SFTP (network gear, a locked down account) says no -
+    // or nothing at all: do not wait forever.
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), ch.wait()).await {
+            Ok(Some(russh::ChannelMsg::Success)) => break,
+            Ok(Some(russh::ChannelMsg::Failure)) => bail!("The server does not offer SFTP"),
+            Ok(Some(_)) => continue,
+            Ok(None) => bail!("The server closed the SFTP channel"),
+            Err(_) => bail!("The server did not answer the SFTP request"),
+        }
+    }
     let cfg = russh_sftp::client::Config { max_concurrent_reads: 32, max_concurrent_writes: 32, request_timeout_secs: 60, ..Default::default() };
-    let sftp = Arc::new(SftpSession::new_with_config(ch.into_stream(), cfg).await.map_err(|e| anyhow!("SFTP: {e}"))?);
+    let sftp = tokio::time::timeout(Duration::from_secs(20), SftpSession::new_with_config(ch.into_stream(), cfg))
+        .await
+        .map_err(|_| anyhow!("SFTP: the server did not answer"))?
+        .map_err(|e| anyhow!("SFTP: {e}"))?;
+    let sftp = Arc::new(sftp);
     *g = Some(sftp.clone());
     Ok(sftp)
 }
