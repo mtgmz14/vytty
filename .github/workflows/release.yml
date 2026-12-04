@@ -1,14 +1,23 @@
 name: Build & release
 
-# Every push and pull request: the Rust tests (backends against test SSH /
-# Telnet servers, importers, vault compatibility, updater), the UI tests and a
-# headless end-to-end run of the real app. Tags v* (and manual runs): Windows
-# and Linux release builds, each started once as a smoke test. Tags v* also
-# get signed checksums for the in-app updater, build provenance attestations
-# and the GitHub release.
+# Pull requests, pushes to main and manual runs: everything, all at once - the
+# Rust tests (backends against test SSH / Telnet servers and a real OpenSSH
+# server, importers, vault compatibility, updater), the UI tests, the end-to-end
+# test of the real app on Linux and on Windows, the Windows core tests (DPAPI,
+# the OpenSSH agent), and the Windows and Linux release builds, each started
+# once as a smoke test.
+# Tags v*: the release builds, their smoke tests, signed checksums for the
+# in-app updater, build provenance attestations and the GitHub release. The
+# tests are not run twice: the push of the same commit to main runs them, and
+# the tag run waits for their result (a tag on a commit without such a run runs
+# them itself).
 #
-# Optional code signing (see docs/PODPISYWANIE.md) - nothing to configure for
-# unsigned builds:
+# Build caches (Rust, apt packages) are saved only by runs on main. Pull
+# requests and tags can read the caches of main but not each other's, so caches
+# saved elsewhere would only push main's out of the 10 GB limit.
+#
+# Optional code signing of tag and manual builds (see docs/PODPISYWANIE.md) -
+# nothing to configure for unsigned builds:
 #   SignPath.io (free for open source): variables SIGNPATH_ORGANIZATION_ID,
 #     SIGNPATH_PROJECT_SLUG, SIGNPATH_POLICY_SLUG; secret SIGNPATH_API_TOKEN
 #   a .pfx certificate: secrets WIN_CSC_LINK, WIN_CSC_KEY_PASSWORD
@@ -36,23 +45,113 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  VYTTY_SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-speed' }}
 
 jobs:
-  test:
+  # Tags: wait for the tests of the same commit on main instead of repeating them.
+  main-tests:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      passed: ${{ steps.wait.outputs.passed }}
+    steps:
+      - name: Wait for the tests of this commit on main
+        id: wait
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          # Is the commit on main? ("behind" or "identical" compared with main)
+          on_main=$(gh api "repos/$repo/compare/main...$GITHUB_SHA" --jq .status)
+          run=
+          if [ "$on_main" = identical ] || [ "$on_main" = behind ]; then
+            # The run for the push to main appears a moment after the push.
+            for _ in $(seq 18); do
+              run=$(gh api "repos/$repo/actions/workflows/release.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+              if [ -n "$run" ] || [ "$on_main" = behind ]; then break; fi
+              sleep 10
+            done
+          fi
+          if [ -z "$run" ]; then
+            echo "::notice title=Tests::$GITHUB_SHA has no run on main ($on_main) - the tests run here."
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          url="$GITHUB_SERVER_URL/$repo/actions/runs/$run"
+          echo "Tests of $GITHUB_SHA on main: $url"
+          while :; do
+            run_status=$(gh api "repos/$repo/actions/runs/$run" --jq .status)
+            jobs=$(gh api "repos/$repo/actions/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "test" or .name == "e2e-windows")]')
+            state=$(jq -r --arg run "$run_status" '
+              if any(.[]; .conclusion == "failure" or .conclusion == "timed_out") then "failed"
+              elif length < 2 or any(.[]; .status != "completed") then (if $run == "completed" then "none" else "wait" end)
+              elif all(.[]; .conclusion == "success") then "passed"
+              else "none" end' <<< "$jobs")
+            echo "$(date -u +%T) $(jq -r 'map("\(.name): \(.conclusion // .status)") | join(", ")' <<< "$jobs") -> $state"
+            [ "$state" = wait ] || break
+            sleep 20
+          done
+          case "$state" in
+            passed) echo "passed=true" >> "$GITHUB_OUTPUT" ;;
+            failed) echo "::error title=Tests::The tests of this commit failed on main: $url"; exit 1 ;;
+            *) echo "::notice title=Tests::The run on main did not finish its tests ($url) - they run here."
+               echo "passed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  test:
+    needs: main-tests
+    if: ${{ !cancelled() && needs.main-tests.result != 'failure' && needs.main-tests.outputs.passed != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APT_PACKAGES: >-
+        libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev
+        xvfb xauth imagemagick openssh-server tmux inotify-tools
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      # The .deb files come from a cache: the Ubuntu mirror now and then takes
+      # minutes (once 17) for these ~80 MB.
+      - name: apt cache key
+        id: apt
+        run: |
+          echo "prefix=apt-$ImageOS-" >> "$GITHUB_OUTPUT"
+          echo "key=apt-$ImageOS-$ImageVersion-$(echo "$APT_PACKAGES" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: apt-cache
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
       - name: Libraries for the Linux window (WebKitGTK)
         run: |
+          mkdir -p ~/apt-archives/partial
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev xvfb xauth imagemagick openssh-server tmux inotify-tools
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Sandbox::User=root $APT_PACKAGES
+          sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
+          sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
+      - uses: actions/cache/save@v6
+        if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: npm ci
+        with:
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
+      # No install scripts: they only build ssh2's optional native crypto (2 minutes on Windows).
+      - run: npm ci --ignore-scripts
       - name: UI and release tooling tests
         run: npm test
       - run: node scripts/build-ui.js
@@ -73,30 +172,71 @@ jobs:
           path: test/e2e/out
           if-no-files-found: ignore
 
-  windows:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+  # The real app on Windows (WebView2, ConPTY, the SSH client) driven by the
+  # end-to-end test; a debug build, because the test mode is compiled only there.
+  e2e-windows:
+    needs: main-tests
+    if: ${{ !cancelled() && needs.main-tests.result != 'failure' && needs.main-tests.outputs.passed != 'true' }}
     runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: read
-    env:
-      WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
-      WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-      AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: npm ci
+        with:
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
+      - run: npm ci --ignore-scripts
+      - run: node scripts/build-ui.js
+      # The OpenSSH agent built into Windows with one key, and no Pageant (issue #7).
+      - name: Start the Windows OpenSSH agent with a key
+        shell: cmd
+        run: |
+          sc config ssh-agent start= demand
+          net start ssh-agent
+          "%WINDIR%\System32\OpenSSH\ssh-keygen.exe" -q -t ed25519 -N "" -f "%RUNNER_TEMP%\vytty_agent_key"
+          "%WINDIR%\System32\OpenSSH\ssh-add.exe" "%RUNNER_TEMP%\vytty_agent_key"
+          "%WINDIR%\System32\OpenSSH\ssh-add.exe" -l
+      # --workspace, not -p vytty-core: the dependencies then get the same
+      # features as in the app build below and are compiled once, not twice.
+      - name: Core tests on Windows (DPAPI "remember on this computer", OpenSSH agent, paths, updater)
+        run: cargo test --workspace --lib --locked
+        env:
+          VYTTY_EXPECT_OS_KEYSTORE: "1"
+          VYTTY_EXPECT_SSH_AGENT: "1"
+      - run: cargo build -p vytty --locked
+      - name: End-to-end test
+        run: node test/e2e/run.js
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # Code signing (SignPath waits for a manual approval) only for builds that may be released.
+      VYTTY_SIGN: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
+      - run: npm ci --ignore-scripts
       - run: node scripts/build-ui.js
       - name: Build Vytty.exe
         run: cargo build --release -p vytty --locked
@@ -108,18 +248,28 @@ jobs:
 
       # A .pfx certificate or Azure Artifact Signing (no-op when not configured).
       - name: Sign Vytty.exe (certificate file / Azure)
+        if: env.VYTTY_SIGN == 'true'
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: node scripts/sign-win.js dist/win-unpacked/Vytty.exe
 
       # SignPath.io (free code signing for open source).
       - name: Upload Vytty.exe for signing
-        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         id: unsigned-exe
         uses: actions/upload-artifact@v7
         with:
           name: unsigned-exe
           path: dist/win-unpacked/Vytty.exe
       - name: Sign Vytty.exe (SignPath)
-        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -131,7 +281,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-exe
       - name: Use the signed Vytty.exe
-        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         shell: pwsh
         run: Copy-Item signed-exe\Vytty.exe dist\win-unpacked\Vytty.exe -Force
 
@@ -155,58 +305,54 @@ jobs:
           path: |
             dist/Vytty-*-portable.exe
           if-no-files-found: error
-
-  # The real app on Windows (WebView2, ConPTY, the SSH client) driven by the
-  # end-to-end test; a debug build, because the test mode is compiled only there.
-  e2e-windows:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - uses: Swatinem/rust-cache@v2
-      - run: npm ci
-      - run: node scripts/build-ui.js
-      # The OpenSSH agent built into Windows with one key, and no Pageant (issue #7).
-      - name: Start the Windows OpenSSH agent with a key
-        shell: cmd
-        run: |
-          sc config ssh-agent start= demand
-          net start ssh-agent
-          "%WINDIR%\System32\OpenSSH\ssh-keygen.exe" -q -t ed25519 -N "" -f "%RUNNER_TEMP%\vytty_agent_key"
-          "%WINDIR%\System32\OpenSSH\ssh-add.exe" "%RUNNER_TEMP%\vytty_agent_key"
-          "%WINDIR%\System32\OpenSSH\ssh-add.exe" -l
-      - name: Core tests on Windows (DPAPI "remember on this computer", OpenSSH agent, paths, updater)
-        run: cargo test -p vytty-core --lib --locked
-        env:
-          VYTTY_EXPECT_OS_KEYSTORE: "1"
-          VYTTY_EXPECT_SSH_AGENT: "1"
-      - run: cargo build -p vytty --locked
-      - name: End-to-end test
-        run: node test/e2e/run.js
+          retention-days: ${{ !startsWith(github.ref, 'refs/tags/v') && '14' || '' }}
 
   linux:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     # The oldest supported Ubuntu: the AppImage then runs on older distributions too.
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      APT_PACKAGES: >-
+        libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev
+        file xvfb xauth
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      - name: apt cache key
+        id: apt
+        run: |
+          echo "prefix=apt-$ImageOS-" >> "$GITHUB_OUTPUT"
+          echo "key=apt-$ImageOS-$ImageVersion-$(echo "$APT_PACKAGES" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: apt-cache
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: ${{ steps.apt.outputs.prefix }}
       - name: Libraries for the Linux window (WebKitGTK)
         run: |
+          mkdir -p ~/apt-archives/partial
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev file xvfb xauth
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Sandbox::User=root $APT_PACKAGES
+          sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
+          sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
+      - uses: actions/cache/save@v6
+        if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+      # The current stable Rust: while new runner images roll out, two Rust
+      # versions are in use, and a cache saved with one is no use to the other.
+      - name: Rust (stable)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: npm ci
+        with:
+          save-if: ${{ env.VYTTY_SAVE_CACHES }}
+      - run: npm ci --ignore-scripts
       - name: Build the AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
@@ -226,10 +372,15 @@ jobs:
           name: vytty-linux
           path: dist/Vytty-*.AppImage
           if-no-files-found: error
+          retention-days: ${{ !startsWith(github.ref, 'refs/tags/v') && '14' || '' }}
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, e2e-windows, linux]
+    needs: [main-tests, test, e2e-windows, windows, linux]
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.windows.result == 'success' && needs.linux.result == 'success'
+      && needs.main-tests.result == 'success'
+      && (needs.main-tests.outputs.passed == 'true' || (needs.test.result == 'success' && needs.e2e-windows.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
