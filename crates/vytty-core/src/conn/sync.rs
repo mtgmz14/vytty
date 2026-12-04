@@ -341,6 +341,9 @@ impl Manager {
             if started.elapsed() > Duration::from_secs(120) {
                 wait = 5;
             }
+            // The connection's own events are in the log already; this says what the job does next.
+            let name = [s(job.spec["session"].get("name")), s(job.spec["session"].get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+            self.logger.event(&format!("sync job {} {name}", job.id), crate::logger::Level::Warn, &format!("Folder sync of {} stopped: {msg} - retrying in {wait} s", job.remote));
             self.sync_emit(&job.id, json!({ "state": "error", "message": format!("{msg} - retrying in {wait} s"), "files": total, "last": last }));
             tokio::time::sleep(Duration::from_secs(wait)).await;
             wait = (wait * 2).min(120);
