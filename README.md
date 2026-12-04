@@ -15,15 +15,16 @@
 </p>
 
 Vytty takes the parts of MobaXterm and SecureCRT that you use every day and leaves out the rest. It is one
-small portable executable written in Rust: no installer, no registry, nothing unpacked. Sessions, settings, the vault and logs all live in a
-`VyttyData` folder next to the `.exe`, so you can carry the whole setup on a USB stick.
+small portable executable written in Rust: no installer, no registry, nothing unpacked, no folder next to the `.exe`.
+Sessions, settings, the vault and logs all live in one data folder - `Documents\Vytty` by default - that you can move
+or rename in Settings (a USB stick works too).
 
 ## Features
 
 **Connections**
 - SSH (password, private key incl. `.ppk`, Pageant/OpenSSH agent, keyboard-interactive/MFA)
 - SSH jump host (bastion), local port forwarding and SOCKS5 dynamic forwarding
-- "Legacy algorithms" switch for old Cisco IOS boxes (`diffie-hellman-group1`, `ssh-rsa`, `aes-cbc`)
+- "Legacy algorithms" switch for old devices and servers (`diffie-hellman-group1`, `ssh-rsa`, `aes-cbc`)
 - Telnet with NAWS/TTYPE negotiation and **auto-login** (answers `Username:` / `Password:` prompts)
 - Serial console (COM ports; baud, data bits, parity, stop bits, flow control)
 - Local shells: PowerShell, pwsh, CMD, WSL, Git Bash, bash/zsh
@@ -33,7 +34,7 @@ small portable executable written in Rust: no installer, no registry, nothing un
 - Session tree with folders and subfolders, drag & drop, search (name, host, user, folder, notes)
 - Multi-select in the tree (Ctrl / Shift click, Ctrl+A) to move, delete or set a credential on many sessions at once (Delete key)
 - Per-session name, color, highlight profile, logging on/off, startup commands and notes
-- Quick connect bar: `user@host:22`, `ssh -p 2222 host`, `telnet 10.0.0.1 23`, `COM3 9600`, `powershell`
+- Quick connect bar: `user@host:22`, `ssh -p 2222 host`, `telnet host 23`, a serial port and its speed, a local shell
 - Duplicate, open all sessions in a folder, save a quick-connect tab as a session
 - Import / export (passwords optionally included, encrypted with an export password)
 - **Import from MobaXterm** (`.mxtsessions` / `MobaXterm.ini`): folders (nested), hosts, ports, users, key paths, SSH gateways and serial settings for hundreds of sessions at once; SSH/Telnet/Serial/Shell/SFTP mapped, other types skipped and reported — reads the username from the session field, the host (`user@host`) or the session name, so it lines up with your credentials
@@ -73,7 +74,10 @@ small portable executable written in Rust: no installer, no registry, nothing un
 - Custom regex rules with a live preview
 
 **Logging**
-- One log file per device and day: `VyttyData/logs/<hostname>#YYYY-MM-DD.log`
+- One log file per device and day: `<data folder>/logs/<hostname>#YYYY-MM-DD.log`
+- Connection events of every session in `logs/Vytty-events#YYYY-MM-DD.log` and as `[Vytty HH:MM:SS]` lines in the
+  terminal: name lookup, the address that answered, server version, algorithms, host key, each login method tried and
+  why it failed, errors with a hint, and how long the session lasted
 - The hostname is read from the device prompt (`SW1#`, `SW1(config)#`, `user@host:~$`), so every session to the
   same device that day **appends** to the same file, with OPEN/CLOSE markers - whether you connected by IP or name.
   Hopping from a jump host to another device switches to that device's file. Without a recognisable prompt the
@@ -104,8 +108,11 @@ small portable executable written in Rust: no installer, no registry, nothing un
 - Snippets / macros: the list starts empty; add your own and send them with one click (`\n` = Enter, `\x03` = Ctrl+C)
 - Press **R** in a disconnected tab to reconnect
 - Find in scrollback (regex, match case), Ctrl+wheel zoom, clickable links (Ctrl+click)
+- **Split view**: drag a tab onto the left, right, top or bottom half of the terminal area to see two sessions side
+  by side (or one above the other); drag the divider to resize, "Unsplit" in the tab menu
 - Tab rename, drag to reorder, color, activity indicator, close others / to the right
-- Visual or audible bell, 20 000 lines of scrollback (configurable)
+- The window opens where you left it: size, position and maximized state
+- Bell: off, flash, sound or both; 20 000 lines of scrollback (configurable)
 
 **Look**
 
@@ -125,7 +132,8 @@ Grab a file from the [Releases](https://github.com/mtgmz14/vytty/releases) page:
 | `Vytty-x.y.z-portable.exe` | Windows: the program itself, one file. Put it in a folder of its own (e.g. `C:\Tools\Vytty`) and run it |
 | `Vytty-x.y.z.AppImage` | Linux |
 
-The first start creates `VyttyData` next to the program and asks you to set up the vault. On Windows Vytty uses the
+The first start creates the data folder `Documents\Vytty` (`~/Documents/Vytty` on Linux) and asks you to set up the
+vault; data of an older version (`VyttyData` next to the program) is moved there by itself. On Windows Vytty uses the
 Microsoft Edge WebView2 Runtime that comes with Windows 10 and 11 (if a locked-down PC lacks it, Vytty says so).
 
 **Verifying a download.** `SHA256SUMS.txt` in every release lists the SHA-256 of each file (`Get-FileHash` on
@@ -191,14 +199,18 @@ In MobaXterm, right-click **User sessions → Export all sessions to file** (or 
 
 ## Data folder
 
+`Documents\Vytty` by default; **Settings → About → Change…** moves it elsewhere or renames it (Vytty restarts and
+takes everything along). The program file itself can be anywhere.
+
 ```
-Vytty-0.10.0-portable.exe
-VyttyData/
+Documents/Vytty/
   settings.json      UI and terminal settings, snippets
   sessions.json      folders and sessions (no passwords)
   vault.json         encrypted credentials
   known_hosts.json   trusted SSH host key fingerprints
+  window-state.json  window size, position, maximized
   logs/SW-CORE-01#2026-09-26.log
+  logs/Vytty-events#2026-09-26.log
 ```
 
 ## Code signing policy
@@ -247,10 +259,10 @@ Rust command (`crates/vytty-core` holds the logic, `src-tauri` the window).
 
 ## Po polsku
 
-Vytty to przenośny (portable) terminal SSH / Telnet / Serial dla sieciowców i adminów Linuksa: drzewo sesji z
+Vytty to przenośny (portable) terminal SSH / Telnet / Serial i lokalna konsola: drzewo sesji z
 folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni Cisco Catalyst / Nexus / Linux, dzienne
 pliki logów per urządzenie (`hostname#RRRR-MM-DD.log` - wszystkie sesje na to samo urządzenie danego dnia dopisują
-się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, panel SFTP
+się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, podział ekranu na dwie sesje (przeciągnij zakładkę na połowę okna), panel SFTP
 podążający za `cd` w terminalu, synchronizacja folderów (pliki, które np. Claude Code tworzy na serwerze, od razu
 trafiają do folderu na Windows), sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,
@@ -258,8 +270,10 @@ bez skryptów pomocniczych, tryb „tylko powiadamiaj” dla komputerów służb
 SecureCRT, mRemoteNG, Tabby (profile, grupy, hasła i klucze z sejfu Tabby, ustawienia terminala i kolory),
 `~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja
 z NetBoxem, obsługa linków `ssh://` / `telnet://` i „Otwórz w…” (WinSCP, PuTTY, RDP...). Od wersji 0.11 całość jest
-napisana w Ruście (Tauri 2): na Windows to jeden mały plik `.exe`, bez instalatora i bez rozpakowywania. Wszystkie dane
-są w folderze `VyttyData` obok programu. Audyt wersji 0.10: [docs/AUDYT-0.10.0.md](docs/AUDYT-0.10.0.md),
+napisana w Ruście (Tauri 2): na Windows to jeden mały plik `.exe`, bez instalatora i bez rozpakowywania; obok niego nie
+powstaje żaden folder. Wszystkie dane są w `Dokumenty\Vytty` (do przeniesienia lub zmiany nazwy w Ustawienia → About),
+okno otwiera się w rozmiarze i stanie z zamknięcia, a dziennik zdarzeń (`logs/Vytty-events#RRRR-MM-DD.log`) opisuje
+każde logowanie, rozłączenie i błąd. Audyt wersji 0.10: [docs/AUDYT-0.10.0.md](docs/AUDYT-0.10.0.md),
 podpisywanie i CrowdStrike: [docs/PODPISYWANIE.md](docs/PODPISYWANIE.md).
 
 ## License

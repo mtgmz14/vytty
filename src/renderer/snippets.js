@@ -1,7 +1,7 @@
 'use strict';
 // Snippets / macros: saved command text sent to the active tab (or all multi-exec tabs).
 (() => {
-  const { el, $, icon, modal, confirmBox, contextMenu, toast, uid } = UI;
+  const { el, help, $, icon, modal, confirmBox, contextMenu, toast, uid } = UI;
 
   // \n and \r = Enter, \t = Tab, \\ = backslash, \xNN = raw byte (e.g. \x03 = Ctrl+C)
   const expand = (text) => text.replace(/\\(n|r|t|\\|x[0-9a-fA-F]{2})/g, (_, c) => {
@@ -28,7 +28,7 @@
       width: 520,
       body: [
         el('label.field', el('span', { text: 'Name' }), name),
-        el('label.field', { title: 'New lines and \\n send Enter. \\t = Tab, \\x03 = Ctrl+C. Without a trailing \\n the text is only typed.' }, el('span', { text: 'Text to send' }), text),
+        el('label.field', el('span', 'Text to send', help('New lines and \\n send Enter. \\t = Tab, \\x03 = Ctrl+C. Without a trailing \\n the text is only typed.')), text),
       ],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'save', primary: true }],
     });

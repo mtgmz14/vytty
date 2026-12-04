@@ -406,6 +406,9 @@ pub fn parse_with(data: &[u8], password: Option<&str>, keychain: &dyn Keychain) 
                 if is_legacy(opts.get("algorithms")) {
                     sess.insert("legacyAlgorithms".into(), json!(true));
                 }
+                if o("auth") == "agent" {
+                    sess.insert("useAgent".into(), json!(true));
+                }
                 let keys: Vec<String> = opts.get("privateKeys").and_then(|k| k.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
                 let mut key_text: Option<String> = None;
                 let mut key_in_vault = false;
@@ -591,6 +594,7 @@ profiles:
     options:
       host: 10.0.0.1
       user: admin
+      auth: agent
   - id: ssh:sw1
     type: ssh
     name: sw1
@@ -664,6 +668,7 @@ terminal:
         let jump = by_name(&r, "jump");
         assert_eq!(sw1["jumpId"], jump["id"]);
         assert_eq!(jump["port"], json!(22), "profile defaults");
+        assert_eq!((jump["useAgent"].clone(), sw1.get("useAgent").cloned()), (json!(true), None), "auth: agent");
         // Folders: Tabby / Core / WAW
         let folders = r["folders"].as_array().unwrap();
         let f = |id: &Value| folders.iter().find(|x| &x["id"] == id).unwrap().clone();

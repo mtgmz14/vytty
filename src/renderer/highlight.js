@@ -1,5 +1,5 @@
 'use strict';
-// Syntax highlighting for terminal output (Cisco IOS/IOS-XE, Cisco NX-OS, Linux).
+// Syntax highlighting for terminal output (Linux, network devices, logs).
 // Works on the raw stream before it reaches xterm.js: escape sequences are
 // passed through untouched and SGR colour codes are injected around matches
 // in plain text. Output the remote side already coloured, and full-screen
@@ -19,8 +19,9 @@
   const ipv6 = rule('IPv6', /(?<![\w:.])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\/\d{1,3})?(?![\w:])/gi, 'cyan',
     (m) => /[0-9a-f]/i.test(m) && (/::/.test(m) || /[a-f]/i.test(m)));
   const mac = rule('MAC', /\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|\b[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}\b/gi, 'magenta');
-  const isoDate = rule('Date', /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g, 'gray');
-  const sysDate = rule('Syslog time', /\*?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, 'gray');
+  // Dates and times: a soft colour that stays readable on dark and light themes.
+  const isoDate = rule('Date', /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g, 'brightBlue');
+  const sysDate = rule('Syslog time', /\*?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, 'brightBlue');
 
   // ----------------------------------------------------------------- Cisco
   const syslog = {
@@ -79,7 +80,7 @@
     'cisco-ios': { name: 'Cisco IOS / IOS-XE (Catalyst)', rules: [...ciscoCommon, bgpBad, netBad, netWarn, netGood] },
     'cisco-nxos': { name: 'Cisco NX-OS (Nexus)', rules: [...ciscoCommon, nxBad, nxGood, bgpBad, netBad, netWarn, netGood] },
     linux: { name: 'Linux', rules: [systemdOk, systemdFail, systemdWarn, sysDate, isoDate, percent, mac, ipv4, ipv6, userHost, linuxBad, linuxWarn, linuxGood] },
-    auto: { name: 'Auto (Cisco + Linux)', rules: [systemdOk, systemdFail, systemdWarn, ...ciscoCommon, percent, nxBad, nxGood, bgpBad, netBad, linuxBad, netWarn, linuxWarn, netGood, linuxGood] },
+    auto: { name: 'Auto', rules: [systemdOk, systemdFail, systemdWarn, ...ciscoCommon, percent, nxBad, nxGood, bgpBad, netBad, linuxBad, netWarn, linuxWarn, netGood, linuxGood] },
     none: { name: 'None', rules: [] },
   };
 

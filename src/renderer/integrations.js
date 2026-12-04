@@ -2,7 +2,7 @@
 // Integrations with other tools: session import / export, NetBox sync,
 // ssh:// telnet:// links and "Open with" external programs.
 (() => {
-  const { el, modal, confirmBox, inputBox, toast, uid } = UI;
+  const { el, help, modal, confirmBox, inputBox, toast, uid } = UI;
 
   // ------------------------------------------------------------ import
   const sameText = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
@@ -105,6 +105,8 @@
     const settingsPatch = data.settings && Object.keys(data.settings).length ? data.settings : null;
     if (!data.sessions.length && !settingsPatch) { toast(`No importable sessions found in that ${format === 'securecrt-dir' ? 'folder' : 'file'}`, 'error'); return; }
     const applySettings = settingsPatch ? el('input', { type: 'checkbox', checked: true }) : null;
+    const sshCount = data.sessions.filter((s) => s.protocol === 'ssh').length;
+    const useAgent = sshCount ? el('input', { type: 'checkbox', checked: false }) : null;
     const warnings = data.warnings || [];
     const st = data.stats;
     const byType = Object.entries(st.byType || {}).sort((a, b) => b[1] - a[1]);
@@ -119,12 +121,15 @@
         skipped.length ? el('p.muted', { style: { marginTop: '10px' }, text: `Skipped (no matching protocol in Vytty): ${skipped.map(([t, n]) => `${n} ${t}`).join(', ')}.` }) : null,
         pwCount ? el('div.notice.info', { style: { marginTop: '10px' }, text: `${pwCount} password${pwCount === 1 ? '' : 's'} will be stored in Vytty's encrypted vault${App.vault.unlocked ? '' : ' (unlock the vault first, otherwise they are skipped)'}.` }) : null,
         warnings.length ? el('p.muted', { style: { marginTop: '10px', whiteSpace: 'pre-line' }, text: warnings.slice(0, 8).join('\n') + (warnings.length > 8 ? `\n… ${warnings.length - 8} more` : '') }) : null,
-        applySettings ? el('label.check', { style: { marginTop: '10px' }, title: data.settingsList.join('\n') }, applySettings, el('span', { text: `Terminal settings from ${data.label} (${data.settingsList.length})` })) : null,
+        useAgent ? el('label.check', { style: { marginTop: '10px' } }, useAgent, el('span', { text: `Use the SSH agent for all ${sshCount} SSH session${sshCount === 1 ? '' : 's'}` }),
+          help('Pageant or the OpenSSH agent logs these sessions in. Unticked, each session keeps what the file says.')) : null,
+        applySettings ? el('label.check', { style: { marginTop: useAgent ? '0' : '10px' } }, applySettings, el('span', { text: `Terminal settings from ${data.label} (${data.settingsList.length})` }), help(data.settingsList.join('\n'))) : null,
       ],
       buttons: [{ label: 'Cancel', value: false }, { label: data.sessions.length ? `Import ${data.sessions.length}` : 'Import', value: true, primary: true }],
     });
     if (!ok) return;
     if (applySettings && applySettings.checked) await importSettings(settingsPatch, data.label);
+    if (useAgent && useAgent.checked) for (const s of data.sessions) if (s.protocol === 'ssh') s.useAgent = true;
     if (!data.sessions.length) return;
     const { idMap, added, skipped: dups } = mergeIntoTree(data.folders, data.sessions);
     await App.saveTree();

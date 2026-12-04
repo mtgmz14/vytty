@@ -84,11 +84,16 @@ function netboxServer() {
   clearTimeout(timer);
   ssh.close();
   nb.close();
+  // The window's size and position were saved for the next start.
+  let winState = null;
+  try { winState = JSON.parse(fs.readFileSync(path.join(work, 'data', 'window-state.json'), 'utf8')); } catch { /* checked below */ }
+  const winOk = winState && winState.width >= 760 && winState.height >= 480 && winState.scale > 0;
+  console.log(`[e2e] window state ${winOk ? 'saved' : 'MISSING'}: ${JSON.stringify(winState)}`);
   // WebView2 helper processes may still hold their profile for a moment (Windows).
   try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 }); } catch (err) { console.log(`[e2e] could not remove ${work}: ${err.code}`); }
   if (pageErrors.length) {
     console.error(`[e2e] ${pageErrors.length} error(s) in the page`);
     process.exit(1);
   }
-  process.exit(code);
+  process.exit(winOk ? code : 1);
 })();

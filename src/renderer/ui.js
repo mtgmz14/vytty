@@ -153,12 +153,19 @@
     modalStack[modalStack.length - 1]._close(null);
   });
 
-  function confirmBox(title, message, { okLabel = 'OK', danger = false, cancelLabel = 'Cancel' } = {}) {
+  // With `checkbox: { label }` it resolves to { ok, checked } instead of a boolean.
+  function confirmBox(title, message, { okLabel = 'OK', danger = false, cancelLabel = 'Cancel', checkbox } = {}) {
+    const cb = checkbox ? el('input', { type: 'checkbox', checked: !!checkbox.checked }) : null;
     return modal({
       title,
-      body: el('p.pre', { text: message }),
+      body: [el('p.pre', { text: message }), cb ? el('label.check', cb, el('span', { text: checkbox.label })) : null],
       buttons: [{ label: cancelLabel, value: false }, { label: okLabel, value: true, primary: !danger, danger }],
-    }).then((v) => v === true);
+    }).then((v) => (cb ? { ok: v === true, checked: cb.checked } : v === true));
+  }
+
+  // A small "?" that shows a hint when pointed at (no text next to controls).
+  function help(text) {
+    return el('span.help-tip', { title: text, tabindex: '0', 'aria-label': text, on: { click: (e) => { e.preventDefault(); e.stopPropagation(); } } }, '?');
   }
 
   function inputBox(title, label, { value = '', password = false, placeholder = '', okLabel = 'OK', checkbox } = {}) {
@@ -251,5 +258,5 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
-  window.UI = { el, $, $$, icon, modal, hasModal, confirmBox, inputBox, contextMenu, closeMenu, toast, uid, debounce, fmtSize, fmtDate };
+  window.UI = { el, $, $$, icon, help, modal, hasModal, confirmBox, inputBox, contextMenu, closeMenu, toast, uid, debounce, fmtSize, fmtDate };
 })();

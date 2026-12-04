@@ -105,12 +105,12 @@
       });
       this.term.onBell(() => {
         const b = App.settings.bell;
-        if (b === 'sound') beep();
-        if (b === 'visual' || b === 'sound') {
+        if (b === 'sound' || b === 'both') beep();
+        if (b === 'visual' || b === 'both') {
           this.wrap.classList.remove('bell');
           void this.wrap.offsetWidth;
           this.wrap.classList.add('bell');
-          if (App.active !== this) this.tabEl.classList.add('activity');
+          if (!this.wrap.classList.contains('active')) this.tabEl.classList.add('activity');
         }
       });
       const copySel = debounce(() => {
@@ -139,6 +139,10 @@
       this.wrap.addEventListener('mousedown', (e) => {
         if (e.button === 1 && App.settings.middleClick === 'paste') { e.preventDefault(); this.paste(); }
       });
+      // Split view: a click (or the keyboard focus) in a pane focuses it.
+      const focusPane = () => { if (App.active !== this && !this.disposed && this.wrap.classList.contains('active')) this.activate(); };
+      this.wrap.addEventListener('pointerdown', focusPane, true);
+      this.wrap.addEventListener('focusin', focusPane);
       this.wrap.addEventListener('wheel', (e) => {
         if (!e.ctrlKey) return;
         e.preventDefault();
@@ -166,26 +170,14 @@
       // tab header
       this.titleEl = el('span.title', { text: this.title });
       this.dotEl = el('span.status-dot');
+      // Dragging (reorder, split) is done with pointer events in split.js.
       this.tabEl = el('div.tab', {
-        draggable: true,
         title: this.title,
         on: {
           mousedown: (e) => { if (e.button === 0) this.activate(); },
           auxclick: (e) => { if (e.button === 1) { e.preventDefault(); this.close(); } },
           dblclick: () => this.rename(),
           contextmenu: (e) => { e.preventDefault(); this.menu(e.clientX, e.clientY, true); },
-          dragstart: (e) => { e.dataTransfer.setData('text/vytty-tab', this.id); this.tabEl.classList.add('dragging'); },
-          dragend: () => this.tabEl.classList.remove('dragging'),
-          dragover: (e) => { if (e.dataTransfer.types.includes('text/vytty-tab')) { e.preventDefault(); this.tabEl.classList.add('drop-before'); } },
-          dragleave: () => this.tabEl.classList.remove('drop-before'),
-          drop: (e) => {
-            this.tabEl.classList.remove('drop-before');
-            const other = App.tabs.find((t) => t.id === e.dataTransfer.getData('text/vytty-tab'));
-            if (!other || other === this) return;
-            App.tabs.splice(App.tabs.indexOf(other), 1);
-            App.tabs.splice(App.tabs.indexOf(this), 0, other);
-            this.tabEl.before(other.tabEl);
-          },
         },
       },
       el('span.tab-color', { style: { background: this.source.color || 'transparent' } }),
@@ -234,7 +226,7 @@
     receive(data) {
       if (App.settings.highlight.enabled && this.hlProfile !== 'none') this.hl.process(data, (t) => this.term.write(t));
       else this.term.write(data);
-      if (App.active !== this && !this.tabEl.classList.contains('activity')) this.tabEl.classList.add('activity');
+      if (!this.wrap.classList.contains('active') && !this.tabEl.classList.contains('activity')) this.tabEl.classList.add('activity');
     }
 
     status(state, message) {
@@ -293,16 +285,12 @@
     }
 
     // ------------------------------------------------------------ UI
+    // Show the tab (split view: focus its pane, or show it in the focused one).
     activate() {
       if (App.active === this) return;
-      if (App.active) {
-        App.active.wrap.classList.remove('active');
-        App.active.tabEl.classList.remove('active');
-      }
+      App.Split.show(this);
       App.active = this;
-      this.wrap.classList.add('active');
-      this.tabEl.classList.add('active');
-      this.tabEl.classList.remove('activity');
+      App.Split.layout();
       this.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       requestAnimationFrame(() => { this.fitNow(); this.focus(); });
       App.emit('tab-changed', this);
@@ -363,6 +351,7 @@
         !fromTab ? '-' : null,
         { label: this.state === 'closed' ? 'Reconnect' : 'Reconnect (restart)', icon: 'refresh', shortcut: 'Ctrl+Shift+R', action: () => this.connect() },
         { label: 'Duplicate tab', icon: 'copy', shortcut: 'Ctrl+Shift+T', action: () => App.openSession(this.source) },
+        ...(fromTab ? App.Split.menuItems(this) : []),
         { label: 'Rename tab', icon: 'edit', action: () => this.rename() },
         saved ? { label: 'Edit session…', icon: 'settings', action: () => App.emit('edit-session', saved) } : { label: 'Save as session…', icon: 'plus', action: () => App.Sessions.saveAsSession(this.source, this) },
         ...App.Tools.menuItems(this.source),
@@ -382,9 +371,10 @@
       if (this.disposed || this.closing) return;
       if (this.state === 'connected' && App.settings.confirmCloseConnected && !skipConfirm) {
         this.closing = true;
-        const ok = await confirmBox('Close tab', `"${this.title}" is still connected. Disconnect and close?`, { okLabel: 'Close' });
+        const r = await confirmBox('Close tab', `"${this.title}" is still connected. Disconnect and close?`, { okLabel: 'Close', checkbox: { label: 'Do not ask again' } });
         this.closing = false;
-        if (!ok || this.disposed) return;
+        if (!r.ok || this.disposed) return;
+        if (r.checked) { App.settings.confirmCloseConnected = false; App.saveSettings(); }
       }
       this.disposed = true;
       if (this.connId) { byConn.delete(this.connId); vytty.conn.close(this.connId).catch(() => {}); }
@@ -394,12 +384,14 @@
       this.tabEl.remove();
       this.wrap.remove();
       this.term.dispose();
+      // Split view: another hidden tab takes the pane, or the split ends.
+      const next = App.Split.removed(this, idx);
       if (App.active === this) {
         App.active = null;
-        const next = App.tabs[idx] || App.tabs[idx - 1];
         if (next) next.activate();
-        else { App.renderWelcome(); App.emit('tab-changed', null); }
+        else { App.Split.layout(); App.renderWelcome(); App.emit('tab-changed', null); }
       } else {
+        App.Split.layout();
         App.emit('tab-changed', App.active);
       }
     }
@@ -436,7 +428,7 @@
 
   App.on('settings', () => App.tabs.forEach((t) => t.applySettings()));
   App.on('theme', () => App.tabs.forEach((t) => { t.term.options.theme = App.theme.term; }));
-  App.on('layout', () => requestAnimationFrame(() => App.active && App.active.fitNow()));
+  App.on('layout', () => requestAnimationFrame(() => App.Split.fit()));
   App.on('focus-terminal', () => App.active && App.active.focus());
   // Give the keyboard back to the terminal when the last dialog closes.
   window.addEventListener('vytty:modal-closed', () => {
@@ -507,7 +499,13 @@
       input.select();
       run(true);
     });
-    App.on('tab-changed', () => { if (!bar.classList.contains('hidden')) count.textContent = ''; });
+    let searched = null;
+    App.on('tab-changed', (t) => {
+      // Split view: the pane that lost the focus keeps no search marks.
+      if (searched && searched !== t && !searched.disposed && searched.wrap.classList.contains('active')) searched.search.clearDecorations();
+      searched = t;
+      if (!bar.classList.contains('hidden')) count.textContent = '';
+    });
   }
 
   function initTabbar() {
@@ -530,12 +528,12 @@
     });
     $('#tabs').addEventListener('wheel', (e) => { $('#tabs').scrollLeft += e.deltaY; }, { passive: true });
 
-    const ro = new ResizeObserver(debounce(() => App.active && App.active.fitNow(), 30));
+    const ro = new ResizeObserver(debounce(() => App.Split.fit(), 30));
     ro.observe($('#terminals'));
   }
 
   App.Tabs = {
-    init() { initTabbar(); initFind(); },
+    init() { initTabbar(); initFind(); App.Split.init(); },
     Tab,
   };
 })();

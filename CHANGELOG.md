@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.15.0 - 2026-12-04
+
+**Split view**
+- Drag a tab onto the left, right, top or bottom half of the terminal area and the two sessions sit side by side
+  (or one above the other). Drag the divider to resize (double-click resets it), click a pane to type into it,
+  "Split right" / "Split down" / "Unsplit" in the tab menu. Dropping a tab in the middle shows it alone again.
+
+**Window and data folder**
+- The window opens with the size, position and maximized state it was closed with (a monitor that is gone puts it
+  back on the main one).
+- The data folder is `Documents\Vytty` (`~/Documents/Vytty` on Linux): the `.exe` no longer creates a `VyttyData`
+  folder next to itself. An existing `VyttyData` (next to the program, or from winget) is moved there on the first
+  start - checked file by file before the old folder is removed.
+- **Settings → About → Change…** moves the data folder somewhere else or gives it another name; Vytty restarts and
+  takes everything along.
+
+**Logs**
+- Connection events in the terminal (`[Vytty HH:MM:SS]`, yellow for warnings, red for errors) and in a daily events
+  log of all sessions, `logs/Vytty-events#YYYY-MM-DD.log`: name lookup and the address that answered, server version
+  and algorithms, host key, every login method tried and why it was refused, the shell, the end of the session with
+  its duration. Errors say what happened in plain words with a hint (connection refused, timeout, no route, DNS,
+  wrong password, key not accepted, agent without keys...). Passwords never go into a log.
+
+**Settings and dialogs**
+- Bell: Off / Flash / Sound / Sound and flash - e.g. Backspace on an empty line no longer has to flash the area
+  around the terminal.
+- "Do not ask again" when closing a connected session or quitting; the question can be turned back on in
+  Settings → Mouse & clipboard ("Ask before closing a connected session").
+- Hints next to form fields sit behind a small "?" (point at it) instead of showing as text.
+- Import: one checkbox turns on "Use SSH agent" for all imported SSH sessions; Tabby profiles with agent login
+  get it by themselves.
+
+**Look**
+- Title bar: no gap between the logo and the side panel button, and no "+" (the side panel has it).
+- Dates and times in the highlighting are readable (light blue instead of dark grey).
+- Neutral texts and examples instead of Cisco-only ones (quick connect, welcome page, highlighting profile "Auto").
+
+**Fixes**
+- CSV export: SSH and Telnet sessions no longer carry a serial port and baud rate, serial sessions no host; the
+  session editor stops saving serial settings on other protocols.
+
+**Releases**
+- A release takes minutes instead of most of an hour: all builds and tests run at the same time with cached
+  packages, and the tag run reuses the tests of the same commit on `main`.
+
 ## 0.14.1 - 2026-12-03
 
 **Fixes**

@@ -1,7 +1,7 @@
 'use strict';
 // Session tree (sidebar), session editor and quick connect.
 (() => {
-  const { el, $, icon, modal, confirmBox, inputBox, contextMenu, toast, uid } = UI;
+  const { el, help, $, icon, modal, confirmBox, inputBox, contextMenu, toast, uid } = UI;
 
   const PROTOCOLS = {
     ssh: { label: 'SSH', icon: 'server', port: 22 },
@@ -278,9 +278,9 @@
 
     const f = {};
     const input = (key, props = {}) => (f[key] = el('input.input', { type: 'text', value: s[key] ?? '', spellcheck: false, ...props }));
-    // Hints show on hover only: no descriptions next to the controls.
-    const field = (label, control, hint, cls = '') => el(`label.field${cls}`, hint ? { title: hint } : {}, el('span', { text: label }), control);
-    const check = (key, label, hint) => el('label.check', hint ? { title: hint } : {}, (f[key] = el('input', { type: 'checkbox', checked: !!s[key] })), el('span', { text: label }));
+    // Hints sit behind a "?" next to the label: no descriptions next to the controls.
+    const field = (label, control, hint, cls = '') => el(`label.field${cls}`, el('span', label, hint ? help(hint) : null), control);
+    const check = (key, label, hint) => el('label.check', (f[key] = el('input', { type: 'checkbox', checked: !!s[key] })), el('span', { text: label }), hint ? help(hint) : null);
     const select = (key, options, value) => {
       const sel = el('select.input', options.map(([v, l]) => el('option', { value: v, text: l })));
       sel.value = String(value ?? s[key] ?? '');
@@ -435,7 +435,7 @@
       el('div', { dataset: { only: 'ssh' } },
         field('Jump host (bastion)', select('jumpId', jumpOptions, s.jumpId || ''), 'Connect through another saved SSH session'),
         el('div.field-row', field('Keepalive interval (s)', input('keepalive', { value: s.keepalive ?? '', placeholder: `default ${App.settings.ssh.keepaliveInterval}` }))),
-        check('legacyAlgorithms', 'Allow legacy algorithms', '(old Cisco IOS: diffie-hellman-group1, ssh-rsa, aes-cbc)'),
+        check('legacyAlgorithms', 'Allow legacy algorithms', 'For old devices and servers: diffie-hellman-group1, ssh-rsa, aes-cbc'),
         el('h4', { text: 'Port forwarding', style: { margin: '14px 0 8px', fontSize: '12px', color: 'var(--muted)' } }),
         fwdBox,
         el('button.btn.small', { type: 'button', on: { click: () => addFwd() } }, icon('plus', 12), 'Add forward')),
@@ -471,6 +471,9 @@
       out.keepalive = f.keepalive.value === '' ? undefined : Number(f.keepalive.value);
       out.forwards = [...fwdBox.children].map((r) => r._get()).filter((x) => x.listenPort);
       if (!out.name) out.name = out.protocol === 'serial' ? out.serialPath : out.protocol === 'local' ? (out.shell || 'Local shell') : out.host;
+      // Keep only what belongs to the protocol (no baud rate on an SSH session).
+      if (out.protocol !== 'serial') for (const k of ['serialPath', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flowControl']) delete out[k];
+      if (out.protocol !== 'local') for (const k of ['shell', 'shellArgs', 'cwd']) delete out[k];
       return out;
     };
 
@@ -541,7 +544,7 @@
       if (e.key === 'Escape') { qc.value = ''; qc.blur(); App.emit('focus-terminal'); }
       if (e.key !== 'Enter') return;
       const spec = parseQuick(qc.value);
-      if (!spec) { toast('Could not parse. Try user@host, telnet host 23, COM3 9600 or powershell', 'error'); return; }
+      if (!spec) { toast('Could not parse - try user@host or user@host:port', 'error'); return; }
       const hist = [qc.value.trim(), ...(App.settings.qcHistory || []).filter((h) => h !== qc.value.trim())].slice(0, 25);
       App.settings.qcHistory = hist;
       App.saveSettings();

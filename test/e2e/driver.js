@@ -268,6 +268,203 @@
     const plan = await vytty.tools.plan({ type: 'url', args: 'https://{host}/' }, App.session('s-ssh'));
     eq(plan, { type: 'url', url: 'https://127.0.0.1/' }, 'tool plan');
 
+    step = 'split view';
+    {
+      const [tA, tB] = App.tabs; // the local shell and the SSH tab
+      ok(App.tabs.length === 2 && tA.state === 'connected' && tB.state === 'connected', 'two connected tabs');
+      const area = document.querySelector('#terminals').getBoundingClientRect();
+      const box = (t) => t.wrap.getBoundingClientRect();
+      const onScreen = () => App.tabs.filter((t) => getComputedStyle(t.wrap).display !== 'none');
+      const near = (a, b, tol = 4) => Math.abs(a - b) <= tol;
+      const names = (list) => list.map((t) => t.title);
+      // Pointer events as the mouse sends them (the tab drag listens to these);
+      // a press on a tab also brings its mousedown (that is what selects it).
+      const pe = (type, x, y, target) => (target || document.elementFromPoint(x, y) || document).dispatchEvent(new PointerEvent(type, {
+        bubbles: true, cancelable: true, composed: true, pointerId: 7, pointerType: 'mouse', isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: x, clientY: y,
+      }));
+      // Press a tab, move through `via` points to (x, y), release.
+      const dragTab = async (t, x, y, during, via = []) => {
+        const r = t.tabEl.getBoundingClientRect();
+        let [px, py] = [r.left + 30, r.top + r.height / 2];
+        pe('pointerdown', px, py, t.tabEl);
+        t.tabEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: px, clientY: py }));
+        for (const [qx, qy] of [...via, [x, y]]) {
+          for (let i = 1; i <= 8; i++) { pe('pointermove', px + ((qx - px) * i) / 8, py + ((qy - py) * i) / 8); await wait(16); }
+          [px, py] = [qx, qy];
+        }
+        if (during) await during();
+        pe('pointerup', x, y);
+        await wait(250);
+      };
+      const resizes = [];
+      const realResize = vytty.conn.resize;
+      vytty.conn.resize = (id, cols, rows) => { resizes.push([id, cols, rows]); return realResize(id, cols, rows); };
+      try {
+        tB.activate();
+        await wait(150);
+        const fullCols = tB.term.cols;
+        ok(onScreen().length === 1 && near(box(tB).width, area.width, 1), 'one pane fills the area');
+
+        // Split by the API: the tab goes right, the one on screen stays left.
+        ok(App.Split.split(tA, 'right'), 'split right');
+        await wait(250);
+        eq([App.Split.dir, names(App.Split.panes), App.active.title], ['row', names([tB, tA]), tA.title], 'panes after "Split right"');
+        let [l, r] = [box(tB), box(tA)];
+        ok(onScreen().length === 2, 'both terminals on screen');
+        ok(near(l.width, area.width / 2) && near(r.width, area.width / 2), `half widths: ${l.width} + ${r.width} of ${area.width}`);
+        ok(near(l.left, area.left, 1) && near(r.left, l.right, 1) && near(r.right, area.right, 1) && near(l.top, r.top, 1) && near(l.height, area.height, 1), 'side by side');
+        ok(tA.term.cols < fullCols * 0.6 && tB.term.cols < fullCols * 0.6, `terminals refitted: ${tB.term.cols} + ${tA.term.cols} of ${fullCols} columns`);
+        ok(tA.tabEl.classList.contains('active') && tB.tabEl.classList.contains('shown') && tA.wrap.classList.contains('focused') && !tB.wrap.classList.contains('focused'), 'focus marks');
+        const inPane = (t) => {
+          const sr = t.wrap.querySelector('.xterm-screen').getBoundingClientRect();
+          const wr = box(t);
+          return sr.left >= wr.left - 0.5 && sr.right <= wr.right + 0.5 && sr.top >= wr.top - 0.5 && sr.bottom <= wr.bottom + 0.5;
+        };
+        ok(inPane(tA) && inPane(tB), 'each terminal fits in its pane');
+
+        // Focus: a click into a terminal, a click on a tab that is on screen.
+        pe('pointerdown', l.left + 80, l.top + 60, tB.wrap);
+        pe('pointerup', l.left + 80, l.top + 60, tB.wrap);
+        await wait(100);
+        ok(App.active === tB && tB.wrap.classList.contains('focused') && tB.tabEl.classList.contains('active') && tA.tabEl.classList.contains('shown'), 'a click into the left terminal focuses it');
+        await until(() => document.querySelector('#statusbar').textContent.includes(`${tB.term.cols}×${tB.term.rows}`), 'the status bar of the focused pane', 2000);
+        tA.tabEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+        await wait(100);
+        eq([App.active.title, names(App.Split.panes)], [tA.title, names([tB, tA])], 'a click on a tab on screen focuses its pane');
+        App.emit('find');
+        await wait(100);
+        const findRight = () => document.querySelector('#findbar').getBoundingClientRect().right;
+        ok(near(findRight(), box(tA).right - 18, 2), 'the find bar on the focused pane');
+        tB.activate();
+        await wait(100);
+        ok(near(findRight(), box(tB).right - 18, 2), 'the find bar follows the focus');
+
+        // The divider: each terminal gets its own size, and tells the backend.
+        const dv = document.querySelector('#split-divider');
+        const d = dv.getBoundingClientRect();
+        resizes.length = 0;
+        pe('pointerdown', d.left + d.width / 2, d.top + d.height / 2, dv);
+        for (const f of [0.45, 0.38, 0.3]) { pe('pointermove', area.left + area.width * f, area.top + area.height / 2); await wait(20); }
+        pe('pointerup', area.left + area.width * 0.3, area.top + area.height / 2);
+        await wait(300);
+        [l, r] = [box(tB), box(tA)];
+        ok(near(l.width, area.width * 0.3) && near(r.width, area.width * 0.7), `divider moved: ${l.width} + ${r.width}`);
+        ok(tB.term.cols < tA.term.cols, `narrow pane, fewer columns: ${tB.term.cols} < ${tA.term.cols}`);
+        const sent = (t) => (resizes.filter((x) => x[0] === t.connId).pop() || []).slice(1);
+        eq([sent(tA), sent(tB)], [[tA.term.cols, tA.term.rows], [tB.term.cols, tB.term.rows]], 'each pane sends its own size to the backend');
+        App.Split.setRatio(0.05);
+        await wait(150);
+        ok(near(box(tB).width, area.width * 0.2), 'a pane keeps at least 20%');
+        dv.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        await wait(150);
+        ok(near(box(tB).width, area.width / 2), 'double-click: back to half');
+        checkAlignment('split');
+        await shot('10-split');
+        for (const style of ['compact', 'rounded', 'minimal']) {
+          await App.setStyle(style);
+          await wait(250);
+          checkAlignment(`split, style ${style}`);
+          if (style !== 'minimal') await shot(`10-split-${style}`);
+        }
+
+        // Unsplit by the API.
+        App.Split.unsplit();
+        await wait(250);
+        ok(!App.Split.dir && onScreen().length === 1 && onScreen()[0] === App.active && near(box(App.active).width, area.width, 1), 'one pane again');
+        ok(!document.querySelector('.tab.shown') && dv.classList.contains('hidden'), 'no split marks left');
+
+        // Drag a tab onto the right half: it goes there, the tab on screen stays left.
+        const shown = App.active;
+        const other = App.tabs.find((t) => t !== shown);
+        await dragTab(other, area.right - 40, area.top + area.height / 2, async () => {
+          const z = document.querySelector('#split-drop:not(.hidden) .zone');
+          const zr = z && z.getBoundingClientRect();
+          ok(zr && near(zr.left, area.left + area.width / 2, 2) && near(zr.width, area.width / 2, 2), 'drop zone: the right half');
+          ok(document.querySelector('.tab-ghost') && other.tabEl.classList.contains('dragging'), 'the tab follows the pointer');
+          ok(App.active === shown && onScreen().length === 1, 'the tab on screen stays while dragging');
+          checkAlignment('split, dragging a tab');
+          await shot('10-split-drag');
+        });
+        eq([App.Split.dir, names(App.Split.panes), App.active.title], ['row', names([shown, other]), other.title], 'split by dragging a tab to the right');
+        ok(!document.querySelector('.tab-ghost') && document.querySelector('#split-drop').classList.contains('hidden') && !other.tabEl.classList.contains('dragging'), 'drag cleaned up');
+        // ...to the top: one above the other.
+        await dragTab(other, area.left + area.width / 2, area.top + 20);
+        [l, r] = [box(other), box(shown)];
+        eq([App.Split.dir, names(App.Split.panes)], ['col', names([other, shown])], 'stacked by dragging to the top');
+        ok(near(l.height, area.height / 2) && near(r.top, l.bottom, 1) && near(r.width, area.width, 1), `half heights: ${l.height} + ${r.height}`);
+        ok(inPane(shown) && inPane(other), 'each terminal fits in its pane (stacked)');
+        other.term.write(`\r\n${Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\r\n')}`);
+        await wait(200);
+        await shot('10-split-stacked');
+        // ...into the middle: one pane again.
+        await dragTab(other, area.left + area.width / 2, area.top + area.height / 2);
+        ok(!App.Split.dir && App.active === other && onScreen().length === 1, 'a drag into the middle ends the split');
+
+        // Reordering on the tab bar still works, and keeps the split.
+        App.Split.split(tA, 'right');
+        await wait(200);
+        const order = () => names(App.tabs).join(',');
+        const domOrder = () => [...document.querySelectorAll('#tabs .tab')].map((x) => x.title).join(',');
+        let rb = tB.tabEl.getBoundingClientRect();
+        await dragTab(tA, rb.right - 6, rb.top + rb.height / 2);
+        eq([order(), domOrder(), App.Split.dir], [names([tB, tA]).join(','), names([tB, tA]).join(','), 'row'], 'tab dragged behind the other one');
+        rb = tB.tabEl.getBoundingClientRect();
+        await dragTab(tA, rb.left + 6, rb.top + rb.height / 2);
+        eq([order(), domOrder()], [names([tA, tB]).join(','), names([tA, tB]).join(',')], 'and back in front');
+        // A pane's tab taken out over the terminals and back to the tab bar ends the split.
+        rb = tA.tabEl.getBoundingClientRect();
+        await dragTab(tA, rb.left + 40, rb.top + rb.height / 2, null, [[area.right - 60, area.top + area.height / 2]]);
+        ok(!App.Split.dir && App.active === tB && onScreen().length === 1, 'a pane\'s tab brought back to the tab bar ends the split');
+        App.Split.split(tA, 'right');
+        await wait(200);
+
+        // The tab menu: Split down, Unsplit.
+        const menuItem = (t, label) => {
+          const tr = t.tabEl.getBoundingClientRect();
+          t.tabEl.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: tr.left + 20, clientY: tr.bottom }));
+          return [...document.querySelectorAll('.menu .menu-item')].find((m) => m.querySelector('.menu-label').textContent === label);
+        };
+        ok(menuItem(tB, 'Split down') && menuItem(tB, 'Split right') && menuItem(tB, 'Unsplit'), 'split entries in the tab menu');
+        menuItem(tB, 'Split down').click();
+        await wait(250);
+        eq([App.Split.dir, names(App.Split.panes), App.active.title], ['col', names([tA, tB]), tB.title], 'menu: Split down');
+        menuItem(tB, 'Unsplit').click();
+        await wait(250);
+        ok(!App.Split.dir && App.active === tB && onScreen().length === 1, 'menu: Unsplit');
+
+        // A new tab opens in the focused pane; when it is closed, the hidden tab comes back.
+        App.Split.split(tA, 'right');
+        await wait(150);
+        const tC = App.openSession(E.platform === 'win32'
+          ? { id: null, name: 'cmd', protocol: 'local', shell: 'cmd.exe', shellArgs: '' }
+          : { id: null, name: 'sh2', protocol: 'local', shell: '/bin/sh', shellArgs: '' });
+        await until(() => tC.state === 'connected', 'the third tab', 20000);
+        eq([names(App.Split.panes), App.active.title], [names([tB, tC]), tC.title], 'a new tab in the focused pane');
+        ok(getComputedStyle(tA.wrap).display === 'none' && !tA.tabEl.classList.contains('shown'), 'the replaced tab is hidden');
+        // A hidden tab dragged to the left: the panes stay as they were while dragging.
+        await dragTab(tA, area.left + 40, area.top + area.height / 2, async () => {
+          eq([names(App.Split.panes), App.active.title], [names([tB, tC]), tC.title], 'the panes while dragging a hidden tab');
+        });
+        eq([names(App.Split.panes), App.active.title], [names([tA, tC]), tA.title], 'a hidden tab dragged to the left');
+        // Escape cancels a drag.
+        await dragTab(tB, area.right - 40, area.top + area.height / 2, async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+        eq([names(App.Split.panes), App.active.title, !!document.querySelector('.tab-ghost, #split-drop:not(.hidden)')], [names([tA, tC]), tA.title, false], 'Escape cancels the drag');
+        // Closing the focused pane's tab: the hidden tab takes the pane and the focus.
+        tC.activate();
+        await wait(50);
+        tC.close(true);
+        await wait(250);
+        eq([App.Split.dir, names(App.Split.panes), App.active.title], ['row', names([tA, tB]), tB.title], 'closing a pane brings back a hidden tab');
+        App.Split.unsplit(tB);
+        await wait(200);
+        ok(App.active === tB && !App.Split.dir, 'back to the SSH tab alone');
+      } finally {
+        vytty.conn.resize = realResize;
+      }
+    }
+
     step = 'styles';
     for (const [style, theme] of [['compact', 'paper'], ['rounded', 'vytty-dark'], ['minimal', 'graphite']]) {
       App.settings.theme = theme;
@@ -288,14 +485,37 @@
       checkAlignment(`settings ${section}`);
       await shot(`06-settings-${section.replace(/\W+/g, '-').toLowerCase()}`);
     }
+    // The data folder is fixed by VYTTY_DATA_DIR here: the button says so, and
+    // the backend refuses a move.
+    const change = [...document.querySelectorAll('.settings-content button')].find((b) => b.textContent === 'Change…');
+    ok(change && change.disabled && change.title === 'Set by VYTTY_DATA_DIR', 'data folder button');
+    App.DataFolder.change();
+    await until(() => [...document.querySelectorAll('.modal h2')].some((h) => h.textContent === 'Data folder'), 'the data folder dialog');
+    const dlg = [...document.querySelectorAll('.modal')].pop();
+    const [locInput, nameInput] = dlg.querySelectorAll('input');
+    eq([locInput.value, nameInput.value], [App.info.data.location, App.info.data.name], 'current data folder');
+    [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'Use default').click();
+    eq([locInput.value, nameInput.value], [App.info.data.defaultLocation, 'Vytty'], 'default data folder');
+    [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'OK').click();
+    await until(() => !dlg.querySelector('.notice.danger').classList.contains('hidden'), 'the refusal');
+    eq(dlg.querySelector('.notice.danger').textContent, 'Set by VYTTY_DATA_DIR', 'refusal');
+    checkAlignment('data folder dialog');
+    await shot('06-data-folder');
+    dlg._close(null);
     document.querySelector('.modal')._close(null);
 
     step = 'icon alignment';
     if (alignment.length) throw new Error(`icons not centred on their text:\n  ${alignment.join('\n  ')}`);
 
     step = 'close';
+    // Split view: closing a pane's tab with no hidden tab left ends the split.
+    App.Split.split(App.tabs[0], 'left');
+    const keep = App.Split.panes[1];
+    App.tabs[0].close(true);
+    await until(() => !App.Split.dir && App.active === keep && Math.abs(keep.wrap.getBoundingClientRect().width - document.querySelector('#terminals').clientWidth) < 2, 'the split to end with the last pane', 3000);
     for (const t of [...App.tabs]) t.close(true);
     await until(() => App.tabs.length === 0, 'the tabs to close');
+    ok(!document.querySelector('#welcome').classList.contains('hidden'), 'the welcome page after the last tab');
     log(`OK (${E.platform})`);
   } catch (err) {
     code = 1;

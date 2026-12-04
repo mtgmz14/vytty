@@ -148,7 +148,6 @@
     const tb = $('#toolbar');
     const btn = (name, title, onClick, id) => el('button.icon-btn', { title, id, on: { click: onClick } }, icon(name));
     tb.append(
-      btn('plus', 'New session (Ctrl+Shift+N)', () => App.emit('new-session')),
       btn('terminal', 'Local shell', (e) => {
         const r = e.currentTarget.getBoundingClientRect();
         contextMenu(r.left, r.bottom + 4, localShellMenu());
@@ -251,14 +250,14 @@
     };
     w.replaceChildren(el('div.welcome-inner',
       el('div.welcome-title', el('h1', { text: 'Vytty' }), el('span.ver', { text: App.info.version })),
-      el('p.welcome-sub', { text: 'SSH, Telnet, Serial and local terminal for network and Linux work.' }),
+      el('p.welcome-sub', { text: 'SSH, Telnet, Serial and local terminal.' }),
       el('div.welcome-section',
         el('h3', { text: 'Start' }),
         el('div.welcome-list',
           item('New session…', kbd('Ctrl+Shift+N'), () => App.emit('new-session')),
           item('Quick connect', kbd('Ctrl+Shift+K'), () => $('#qc-input').focus()),
           item('Local shell', App.info.platform === 'win32' ? 'PowerShell, CMD, WSL…' : 'bash, zsh…', shellMenu),
-          item('Import sessions…', 'MobaXterm, PuTTY, SecureCRT, mRemoteNG, SSH config, CSV', () => App.emit('open-settings', 'Import / export')),
+          item('Import sessions…', 'MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby, SSH config, CSV', () => App.emit('open-settings', 'Import / export')),
           item('Session logs', 'Open the log folder', () => vytty.logs.open()))),
       recent.length ? el('div.welcome-section',
         el('h3', { text: 'Recent' }),

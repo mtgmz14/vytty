@@ -3,6 +3,7 @@
 //! to drag files out of the window.
 use super::{Conn, Manager};
 use crate::events::Event;
+use crate::logger::Level;
 use crate::util::{s, truthy};
 use anyhow::{anyhow, bail, Result};
 use russh_sftp::client::SftpSession;
@@ -22,6 +23,22 @@ pub async fn session(conn: &Arc<Conn>) -> Result<Arc<SftpSession>> {
         return Ok(s.clone());
     }
     let client = conn.ssh.lock().unwrap().clone().ok_or_else(|| anyhow!("SFTP is available for connected SSH sessions only"))?;
+    // Events log only: SFTP starts while the shell runs.
+    let sftp = match open(&client).await {
+        Ok(s) => {
+            conn.ev.quiet(Level::Info, "SFTP subsystem started");
+            Arc::new(s)
+        }
+        Err(e) => {
+            conn.ev.quiet(Level::Error, format!("SFTP subsystem failed: {}", super::ssh::error_text(&e)));
+            return Err(e);
+        }
+    };
+    *g = Some(sftp.clone());
+    Ok(sftp)
+}
+
+async fn open(client: &super::ssh::Client) -> Result<SftpSession> {
     let mut ch = client.handle.channel_open_session().await?;
     ch.request_subsystem(true, "sftp").await?;
     // A server without SFTP (network gear, a locked down account) says no -
@@ -36,13 +53,10 @@ pub async fn session(conn: &Arc<Conn>) -> Result<Arc<SftpSession>> {
         }
     }
     let cfg = russh_sftp::client::Config { max_concurrent_reads: 32, max_concurrent_writes: 32, request_timeout_secs: 60, ..Default::default() };
-    let sftp = tokio::time::timeout(Duration::from_secs(20), SftpSession::new_with_config(ch.into_stream(), cfg))
+    tokio::time::timeout(Duration::from_secs(20), SftpSession::new_with_config(ch.into_stream(), cfg))
         .await
         .map_err(|_| anyhow!("SFTP: the server did not answer"))?
-        .map_err(|e| anyhow!("SFTP: {e}"))?;
-    let sftp = Arc::new(sftp);
-    *g = Some(sftp.clone());
-    Ok(sftp)
+        .map_err(|e| anyhow!("SFTP: {e}"))
 }
 
 /// Runs in `/bin/sh` on the server (no single quotes inside). The exec

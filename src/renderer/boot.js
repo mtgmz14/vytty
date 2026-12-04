@@ -1,7 +1,7 @@
 'use strict';
 // Startup: load state, vault unlock, main-process prompts, keyboard shortcuts.
 (() => {
-  const { el, $, $$, icon, modal, confirmBox, inputBox, contextMenu, toast } = UI;
+  const { el, help, $, $$, icon, modal, confirmBox, inputBox, contextMenu, toast } = UI;
 
   // ----------------------------------------------------------- vault
   async function refreshVault() {
@@ -14,9 +14,9 @@
   const rememberBox = (st) => {
     if (!st.canRemember) return { node: null, checked: () => false };
     const cb = el('input', { type: 'checkbox', checked: true });
-    const node = el('label.check', { title: navigator.userAgent.includes('Windows')
-      ? 'Unlocks by itself for your Windows account on this PC. A copy of the folder on another PC still asks.'
-      : 'Unlocks by itself with your desktop keyring. Another computer still asks.' }, cb, el('span', { text: 'Remember on this computer' }));
+    const node = el('label.check', cb, el('span', { text: 'Remember on this computer' }), help(navigator.userAgent.includes('Windows')
+      ? 'Unlocks by itself for your Windows account on this PC. A copy of the data folder on another PC still asks.'
+      : 'Unlocks by itself with your desktop keyring. Another computer still asks.'));
     return { node, checked: () => cb.checked };
   };
   async function rememberIfAsked(box) {
@@ -33,7 +33,7 @@
       title: 'Set up the credential vault',
       width: 480,
       body: [
-        el('p', { text: 'Vytty stores session passwords in an encrypted vault inside its portable data folder. Choose a master password to protect it. Tick "Remember on this computer" to enter it only once.' }),
+        el('p', { text: 'Vytty stores session passwords in an encrypted vault in its data folder. Choose a master password to protect it. Tick "Remember on this computer" to enter it only once.' }),
         err,
         el('label.field', el('span', { text: 'Master password' }), pw1),
         el('label.field', el('span', { text: 'Repeat master password' }), pw2),
@@ -287,8 +287,9 @@
     vytty.win.onCloseRequest(async () => {
       const live = App.tabs.filter((t) => t.state === 'connected');
       if (live.length && App.settings.confirmCloseConnected) {
-        const ok = await confirmBox('Quit Vytty', `${live.length} session${live.length > 1 ? 's are' : ' is'} still connected. Quit anyway?`, { okLabel: 'Quit' });
-        if (!ok) return;
+        const r = await confirmBox('Quit Vytty', `${live.length} session${live.length > 1 ? 's are' : ' is'} still connected. Quit anyway?`, { okLabel: 'Quit', checkbox: { label: 'Do not ask again' } });
+        if (!r.ok) return;
+        if (r.checked) { App.settings.confirmCloseConnected = false; await App.saveSettings(); }
       }
       vytty.win.forceClose();
     });

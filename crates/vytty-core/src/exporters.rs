@@ -146,7 +146,20 @@ pub fn to_csv(tree: &Value) -> String {
     let mut rows = vec![CSV_COLUMNS.join(",")];
     for x in list(tree, "sessions") {
         let folder = folder_path_of(&folders, x.get("folderId").and_then(|v| v.as_str())).join("/");
-        let row: Vec<String> = CSV_COLUMNS.iter().map(|c| csv_field(&if *c == "folder" { folder.clone() } else { s(x.get(*c)) })).collect();
+        let proto = s(x.get("protocol"));
+        // Only the columns that belong to the session's protocol: an SSH
+        // session carries no serial port or baud rate, a serial one no host.
+        let applies = |c: &str| match c {
+            "host" | "port" => proto == "ssh" || proto == "telnet",
+            "username" => proto != "local",
+            "keyPath" => proto == "ssh",
+            "serialPath" | "baudRate" => proto == "serial",
+            _ => true,
+        };
+        let row: Vec<String> = CSV_COLUMNS
+            .iter()
+            .map(|c| csv_field(&if *c == "folder" { folder.clone() } else if applies(c) { s(x.get(*c)) } else { String::new() }))
+            .collect();
         rows.push(row.join(","));
     }
     format!("\u{feff}{}\r\n", rows.join("\r\n"))
