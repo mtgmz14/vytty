@@ -7,6 +7,10 @@
 //! Output is turned into plain text with a tiny line emulator (handles \r, \b,
 //! erase-line and cursor left/right) so "--More--" prompts and progress bars do
 //! not leave garbage.
+//!
+//! Next to them, an app-wide events log (<logDir>/Vytty-events#YYYY-MM-DD.log)
+//! gets one plain line per connection event (connecting, logins, errors,
+//! disconnects) of every session, folder sync included.
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -18,9 +22,54 @@ use std::time::{Duration, Instant};
 fn day_stamp() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
-fn time_stamp() -> String {
+/// HH:MM:SS, local time.
+pub fn time_stamp() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
+
+/// How serious a connection event is: progress (grey in the terminal),
+/// warning (yellow) or error (red).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn word(self) -> &'static str {
+        match self {
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+/// Text for one log line: escape sequences are removed and other control
+/// characters (line breaks in a server's message) become spaces.
+pub fn one_line(text: &str) -> String {
+    static ESC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|.)").unwrap());
+    let plain = ESC.replace_all(text, "");
+    let mut out = String::with_capacity(plain.len());
+    for c in plain.chars() {
+        if c.is_control() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// A line of the events log: "2026-12-03 14:02:11 WARN  [tag] text".
+pub fn event_line(stamp: &str, level: Level, tag: &str, text: &str) -> String {
+    format!("{stamp} {:<5} [{}] {}\n", level.word(), one_line(tag), one_line(text))
+}
+
+pub const EVENTS_LOG: &str = "Vytty-events";
 
 #[derive(Clone, Debug)]
 pub struct LogSettings {
@@ -90,6 +139,21 @@ impl Logger {
         } else {
             PathBuf::from(s.dir.trim())
         }
+    }
+
+    /// Today's events log file.
+    pub fn events_file(&self) -> PathBuf {
+        self.log_dir().join(format!("{EVENTS_LOG}#{}.log", day_stamp()))
+    }
+
+    /// One line in the events log, unless logging is off. It is only queued
+    /// here (the flush thread writes it), so this is cheap to call anywhere.
+    pub fn event(&self, tag: &str, level: Level, text: &str) {
+        if !self.settings.read().unwrap().enabled {
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.append(self.events_file(), &event_line(&stamp, level, tag, text));
     }
 
     fn file_for(&self, host: &str) -> PathBuf {
@@ -423,6 +487,33 @@ mod tests {
         assert!(text.contains("[core] SW1#show run\n"), "{text}");
         assert!(text.contains("[core]  interface Gi1\n"), "{text}");
         assert!(text.contains("CLOSE \"core\" (Closed by user)"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn event_lines_are_one_plain_line() {
+        assert_eq!(one_line("a\r\nb \x1b[31mred\x1b[0m \x1b]0;title\x07end\t"), "a b red end");
+        assert_eq!(
+            event_line("2026-12-03 14:02:11", Level::Warn, "sw1 (ssh admin@h:22)", "Password\nnot accepted"),
+            "2026-12-03 14:02:11 WARN  [sw1 (ssh admin@h:22)] Password not accepted\n"
+        );
+        assert_eq!(event_line("t", Level::Error, "x", "y"), "t ERROR [x] y\n");
+    }
+
+    #[test]
+    fn events_log_respects_logging_enabled() {
+        let dir = std::env::temp_dir().join(format!("vytty-events-{}", crate::util::uid()));
+        let logger = Logger::new(dir.clone());
+        logger.event("sw1", Level::Info, "Connecting to h:22");
+        logger.configure(&json!({ "enabled": false }));
+        logger.event("sw1", Level::Error, "not written");
+        logger.configure(&json!({ "enabled": true }));
+        logger.flush();
+        let file = logger.events_file();
+        assert!(file.file_name().unwrap().to_string_lossy().starts_with("Vytty-events#"), "{file:?}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(" INFO  [sw1] Connecting to h:22\n"), "{text}");
+        assert!(!text.contains("not written"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

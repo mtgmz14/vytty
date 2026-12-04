@@ -114,6 +114,21 @@ impl Rec {
     }
 }
 
+/// Today's events log of the manager.
+fn events_log(mgr: &Manager) -> String {
+    mgr.logger.flush();
+    std::fs::read_to_string(mgr.logger.events_file()).unwrap_or_default()
+}
+
+/// Our lines in the terminal text, without colours.
+fn notes(text: &str) -> Vec<String> {
+    text.split("\r\n").filter_map(|l| l.find("[Vytty ").map(|i| l[i..].replace("\x1b[0m", ""))).collect()
+}
+
+fn has(lines: &[String], want: &str) -> bool {
+    lines.iter().any(|l| l.contains(want))
+}
+
 async fn until(what: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(15);
     while !f() {
@@ -151,6 +166,13 @@ async fn openssh_key_shell_sftp_and_forward() {
     mgr.open("c1".into(), json!({ "session": session(srv.port, false, fw), "cols": 120, "rows": 30 }));
     until("connected", || rec.status("c1").as_deref() == Some("connected") || rec.closed("c1").is_some()).await;
     assert_eq!(rec.status("c1").as_deref(), Some("connected"), "closed: {:?} text: {}", rec.closed("c1"), rec.text("c1"));
+    let lines = notes(&rec.text("c1"));
+    eprintln!("{}", lines.join("\n"));
+    let key = data("user_ed25519_encrypted");
+    assert!(has(&lines, "] Server SSH-2.0-OpenSSH_") && has(&lines, ", new host key ssh-ed25519 SHA256:"), "{lines:#?}");
+    assert!(has(&lines, "Server offers authentication: publickey"), "{lines:#?}");
+    assert!(has(&lines, &format!("Authenticated as {} with public key {} (ssh-ed25519 SHA256:", user(), key.display())), "{lines:#?}");
+    assert!(has(&lines, "Opened a shell (xterm-256color, 120x30)"), "{lines:#?}");
     mgr.write("c1", "echo vytty-$((6*7))-interop\n");
     until("shell output", || rec.text("c1").contains("vytty-42-interop")).await;
 
@@ -207,7 +229,7 @@ async fn openssh_key_shell_sftp_and_forward() {
     assert!(mgr.sftp_op("c1", "stat", &json!({ "path": remote_dir })).await.is_err());
 
     // The local forward reaches the echo service through sshd.
-    until("forward listening", || rec.text("c1").contains("[forward]")).await;
+    until("forward listening", || rec.text("c1").contains(&format!("Port forward 127.0.0.1:{fwd_port} -> 127.0.0.1:{echo_port} listening"))).await;
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", fwd_port)).await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     s.write_all(b"through-the-tunnel").await.unwrap();
@@ -217,6 +239,59 @@ async fn openssh_key_shell_sftp_and_forward() {
 
     mgr.close("c1");
     until("closed", || rec.closed("c1").is_some()).await;
+    let log = events_log(&mgr);
+    eprintln!("{log}");
+    for want in ["Negotiated kex ", "SFTP subsystem started", "Port forward 127.0.0.1:", "Session ended after", ": Closed by user"] {
+        assert!(log.contains(want), "{want:?} in {log}");
+    }
+    assert!(!log.contains("key-pass"), "no passphrases in the log");
+    let _ = std::fs::remove_dir_all(dir);
+    drop(srv);
+}
+
+/// A key the server does not know, a missing key file, a wrong saved passphrase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_key_problems_explained() {
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, dir) = manager();
+    let other = dir.join("other_key");
+    assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&other).status().unwrap().success());
+    let mut sess = session(srv.port, false, json!([]));
+    sess["keyPath"] = json!(other);
+    mgr.open("w1".into(), json!({ "session": sess }));
+    until("w1 closed", || rec.closed("w1").is_some()).await;
+    let who = format!("{}@127.0.0.1", user());
+    assert_eq!(rec.closed("w1").unwrap(), format!("Error: Authentication failed for {who}"));
+    let lines = notes(&rec.text("w1"));
+    eprintln!("{}", lines.join("\n"));
+    assert!(has(&lines, &format!("Public key {} (ssh-ed25519 SHA256:", other.display())) && has(&lines, "not accepted by the server"), "{lines:#?}");
+    assert!(has(&lines, "Hint: the server does not know the key"), "{lines:#?}");
+    let log = events_log(&mgr);
+    let failed = log.lines().find(|l| l.contains("ERROR") &&l.contains(&format!("Authentication failed for {who}"))).unwrap_or_else(|| panic!("{log}"));
+    assert!(failed.contains(&format!("the server offers publickey; tried: public key {} (ssh-ed25519 SHA256:", other.display())) && failed.contains(") - not accepted (hint: "), "{failed}");
+
+    let missing = dir.join("no-such-key");
+    let mut sess = session(srv.port, false, json!([]));
+    sess["keyPath"] = json!(missing);
+    mgr.open("m1".into(), json!({ "session": sess }));
+    until("m1 closed", || rec.closed("m1").is_some()).await;
+    let lines = notes(&rec.text("m1"));
+    assert!(has(&lines, &format!("Private key not found: {}", missing.display())), "{lines:#?}");
+    assert!(has(&lines, "Hint: the server accepts only keys"), "{lines:#?}");
+
+    let mut sess = session(srv.port, false, json!([]));
+    sess["id"] = json!("");
+    mgr.open("p1".into(), json!({ "session": sess, "secret": { "passphrase": "not-the-passphrase" } }));
+    until("p1 connected", || rec.status("p1").as_deref() == Some("connected") || rec.closed("p1").is_some()).await;
+    let lines = notes(&rec.text("p1"));
+    assert!(has(&lines, "The saved passphrase does not open the private key"), "{lines:#?}");
+    assert!(has(&lines, &format!("Authenticated as {} with public key", user())), "{lines:#?}");
+    mgr.close("p1");
+    assert!(!events_log(&mgr).contains("not-the-passphrase"));
     let _ = std::fs::remove_dir_all(dir);
     drop(srv);
 }
@@ -234,6 +309,11 @@ async fn openssh_legacy_algorithms() {
     until("refused", || rec.closed("old").is_some()).await;
     let reason = rec.closed("old").unwrap();
     assert!(reason.starts_with("Error") && reason.contains("Legacy algorithms"), "{reason}");
+    // Both sides' lists, and the server's identification.
+    let lines = notes(&rec.text("old"));
+    eprintln!("{}", lines.join("\n"));
+    assert!(has(&lines, "The server offers ") && has(&lines, "Vytty offers "), "{lines:#?}");
+    assert!(reason.contains("(SSH-2.0-OpenSSH_"), "{reason}");
     mgr.open("legacy".into(), json!({ "session": session(srv.port, true, json!([])) }));
     until("connected", || rec.status("legacy").as_deref() == Some("connected") || rec.closed("legacy").is_some()).await;
     assert_eq!(rec.status("legacy").as_deref(), Some("connected"), "{:?}", rec.closed("legacy"));
@@ -291,6 +371,7 @@ async fn openssh_agent_login_and_diagnostics() {
     until("a3 connected", || rec.status("a3").as_deref() == Some("connected") || rec.closed("a3").is_some()).await;
     assert_eq!(rec.status("a3").as_deref(), Some("connected"), "closed: {:?} text: {}", rec.closed("a3"), rec.text("a3"));
     assert!(!rec.text("a3").contains("SSH agent -"), "no agent notes after a good login: {}", rec.text("a3"));
+    assert!(has(&notes(&rec.text("a3")), &format!("Authenticated as {} with the agent key ssh-ed25519 SHA256:", user())), "{:#?}", notes(&rec.text("a3")));
     mgr.close("a3");
     let _ = agent.kill();
     let _ = agent.wait();
@@ -382,6 +463,11 @@ async fn openssh_folder_sync() {
 
     mgr.sync_stop("j1");
     assert!(std::fs::read_dir(&local).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".vytty-part")));
+    // The background connection has no terminal, but its events are logged.
+    let log = events_log(&mgr);
+    let tag = format!("[sync openssh (ssh {}@127.0.0.1:{}) #", user(), srv.port);
+    assert!(log.lines().any(|l| l.contains(&tag) && l.contains(&format!("Authenticated as {} with public key", user()))), "{log}");
+    assert!(log.lines().any(|l| l.contains(&tag) && l.contains("SFTP subsystem started")), "{log}");
     let _ = std::fs::remove_dir_all(dir);
     drop(srv);
 }

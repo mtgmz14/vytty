@@ -1,5 +1,5 @@
 //! Local shells in a pseudo terminal (ConPTY on Windows).
-use super::{describe, split_args, Cmd, Conn, Manager, Out};
+use super::{describe, split_args, Cmd, Conn, Diag, Manager, Out};
 use crate::util::s;
 use anyhow::{anyhow, Result};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -23,16 +23,23 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
     let pty = native_pty_system();
     let pair = pty.openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| anyhow!("{e}"))?;
     let mut cmd = CommandBuilder::new(&shell);
-    for a in split_args(&s(sess.get("shellArgs"))) {
+    let args = s(sess.get("shellArgs"));
+    for a in split_args(&args) {
         cmd.arg(a);
     }
     let cwd = s(sess.get("cwd"));
     let cwd = if cwd.is_empty() { dirs::home_dir().unwrap_or_default() } else { cwd.into() };
-    cmd.cwd(cwd);
+    cmd.cwd(&cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("{shell}: {e}"))?;
+    let line = if args.trim().is_empty() { shell.clone() } else { format!("{shell} {}", args.trim()) };
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+        let hint = format!("check the shell, its arguments and the start folder ({}) in the session", cwd.display());
+        anyhow::Error::new(Diag { text: format!("Cannot start {line}: {e}"), detail: None, hint: Some(hint) })
+    })?;
     drop(pair.slave);
+    let pid = child.process_id().map(|p| format!(" (pid {p})")).unwrap_or_default();
+    conn.ev.info(format!("Started {line}{pid} in {}", cwd.display()));
     let mut killer = child.clone_killer();
     conn.on_close(Box::new(move || {
         let _ = killer.kill();
@@ -58,10 +65,16 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
 
     let out = conn.out.clone();
     std::thread::Builder::new().name("vytty-pty-wait".into()).spawn(move || {
-        let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(-1);
+        let reason = match child.wait() {
+            Ok(st) => match st.signal() {
+                Some(sig) => format!("Process ended by signal: {sig}"),
+                None => format!("Process exited with code {}", st.exit_code()),
+            },
+            Err(e) => format!("Process exited with code -1 ({e})"),
+        };
         // Let the last output arrive before the tab says the process ended.
         let _ = read_done.recv_timeout(Duration::from_millis(500));
-        let _ = out.send(Out::End(format!("Process exited with code {code}")));
+        let _ = out.send(Out::End(reason));
     })?;
 
     let _ = conn.out.send(Out::Status("connected", describe(sess)));

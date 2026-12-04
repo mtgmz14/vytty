@@ -1,8 +1,8 @@
 //! Telnet with a small option negotiator: answers ECHO / SGA, reports the
 //! window size (NAWS) and the terminal type, escapes IAC in user data.
-use super::{describe, Cmd, Conn, Manager, Out};
+use super::{describe, diag, host_port, io_explain, tcp_connect, Cmd, Conn, Manager, Out};
 use crate::util::{num, s};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -122,15 +122,17 @@ pub fn escape_iac(data: &[u8]) -> Vec<u8> {
 
 pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver<Cmd>) -> Result<()> {
     let host = s(conn.session.get("host"));
+    if host.is_empty() {
+        return Err(diag("No host name or address in the session", None));
+    }
     let p = num(conn.session.get("port"));
     let port = if (1.0..=65535.0).contains(&p) { p as u16 } else { 23 };
     // Without a timeout an unreachable device keeps the tab "connecting" for
     // the OS TCP timeout (21 s on Windows, minutes on Linux).
     let t = num(Some(&mgr.setting(&["ssh", "readyTimeout"])));
     let timeout = Duration::from_millis(if t > 0.0 { t as u64 } else { 20000 });
-    let mut sock = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host.as_str(), port)))
-        .await
-        .map_err(|_| anyhow!("Timed out connecting to {host}:{port}"))??;
+    conn.ev.info(format!("Connecting to {}", host_port(&host, port)));
+    let mut sock = tcp_connect(&conn.ev, &host, port, timeout).await?;
     let _ = sock.set_nodelay(true);
     let _ = conn.out.send(Out::Status("connected", describe(&conn.session)));
     let _ = conn.out.send(Out::Connected { auto_login: true });
@@ -139,7 +141,13 @@ pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver
     loop {
         tokio::select! {
             r = sock.read(&mut buf) => {
-                let n = r?;
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = conn.out.send(Out::End(format!("Connection lost: {}", io_explain(&e).0)));
+                        return Ok(());
+                    }
+                };
                 if n == 0 {
                     let _ = conn.out.send(Out::End("Connection closed by remote host".into()));
                     return Ok(());
