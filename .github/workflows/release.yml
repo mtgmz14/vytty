@@ -45,7 +45,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  VYTTY_SAVE_CACHES: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-speed' }}
+  VYTTY_SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   # Tags: wait for the tests of the same commit on main instead of repeating them.
