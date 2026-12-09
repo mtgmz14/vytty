@@ -149,6 +149,10 @@
     document.querySelector('.modal .btn.primary').click();
     await until(() => App.active && App.active.state === 'connected', 'the SSH connection');
     await until(() => termHas('E2E-SW1#'), 'the device prompt');
+    // Auto: the device prompt adds the network rules; the local shell stays general.
+    await until(() => App.active.hl.mode === 'network', 'Auto finding the network device');
+    await until(() => /Auto · network device/.test(document.querySelector('#statusbar').textContent), 'the status bar naming it');
+    eq(App.tabs[0].hl.mode, 'general', 'the local shell keeps the general rules');
     eq((await vytty.vault.get('s-ssh')).password, 'e2e-pass', 'password saved in the vault');
     App.active.send('show ver\r');
     await until(() => termHas('show ver'), 'the echo');

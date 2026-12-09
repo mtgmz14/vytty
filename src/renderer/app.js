@@ -204,7 +204,7 @@
     }
     if (App.multiExec) parts.push(item(el('span.badge.warn', { text: 'MULTI-EXEC' }), { click: () => App.toggleMultiExec(), title: 'Click to turn off' }));
     if (t) {
-      const prof = VyttyHighlight.PROFILES[t.hlProfile] || 'None';
+      const prof = (VyttyHighlight.PROFILES[t.hlProfile] || 'None') + (t.hlProfile === 'auto' && t.hl && t.hl.mode === 'network' ? ' · network device' : '');
       parts.push(item([icon('code', 12), App.settings.highlight.enabled ? prof : 'Highlight off'], {
         click: (e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -218,7 +218,7 @@
       const logOn = App.settings.logging.enabled && t.logEnabled;
       parts.push(item([el(`span.badge.${logOn ? 'ok' : 'off'}`, { text: logOn ? 'LOG' : 'NO LOG' })], {
         click: () => vytty.logs.open(),
-        title: logOn ? `Logging to ${App.info.logDir} (one file per device and day: hostname#YYYY-MM-DD.log)\nClick to open the log folder` : 'Logging disabled',
+        title: logOn ? `Logging to ${App.info.logDir} (one file per host and day: hostname#YYYY-MM-DD.log)\nClick to open the log folder` : 'Logging disabled',
       }));
       if (t.term) parts.push(item(`${t.term.cols}×${t.term.rows}`));
     }

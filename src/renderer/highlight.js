@@ -1,5 +1,6 @@
 'use strict';
-// Syntax highlighting for terminal output (Linux, network devices, logs).
+// Syntax highlighting for terminal output: shells, logs, services,
+// containers - and network devices' CLIs.
 // Works on the raw stream before it reaches xterm.js: escape sequences are
 // passed through untouched and SGR colour codes are injected around matches
 // in plain text. Output the remote side already coloured, and full-screen
@@ -23,7 +24,7 @@
   const isoDate = rule('Date', /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g, 'brightBlue');
   const sysDate = rule('Syslog time', /\*?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}\s+)?\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, 'brightBlue');
 
-  // ----------------------------------------------------------------- Cisco
+  // ------------------------------------------- network devices (Cisco CLI)
   const syslog = {
     name: 'Syslog mnemonic',
     re: /%[A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)?-[0-7]-[A-Z0-9_]+/g,
@@ -56,7 +57,7 @@
   const nxBad = rule('NX-OS bad state', /\b(?:sfpAbsent|xcvrAbsen|xcvrAbsent|noOperMem|noOperMembers|linkFlapE|linkFlapErrDisabled|suspnd|suspended|sfpInvali|sfpInvalid|udldErrDis|errDisabled|channelErrDisabled|adminDown|linkNotConnected|Link not connected|Administratively down|XCVR not inserted|SFP not inserted|vPC peer-link is down|peer is not reachable|not reachable)\b/g, 'red');
   const nxGood = rule('NX-OS good state', /\b(?:peer adjacency formed ok|peer is alive|success|primary, operational secondary|operational)\b/gi, 'green');
 
-  // ----------------------------------------------------------------- Linux
+  // ------------------------------------- general (Linux, logs, containers)
   const systemdOk = rule('[ OK ]', /\[\s*OK\s*\]/g, 'bold green');
   const systemdFail = rule('[FAILED]', /\[\s*(?:FAILED|FAIL|ERROR|DEPEND)\s*\]/gi, 'bold red');
   const systemdWarn = rule('[WARN]', /\[\s*(?:WARN|WARNING|\*\*\*|TIME)\s*\]/gi, 'bold yellow');
@@ -71,18 +72,39 @@
     },
   };
   const userHost = rule('user@host', /\b[a-z_][\w-]*@[\w][\w.-]*(?=[:\s]|$)/gim, 'bold green');
-  const linuxBad = rule('Linux error', words(['error', 'errors', 'err', 'failed', 'failure', 'fail', 'fatal', 'critical', 'crit', 'emerg', 'alert', 'panic', 'denied', 'refused', 'killed', 'segfault', 'segmentation fault', 'core dumped', 'timeout', 'timed out', 'unreachable', 'not found', 'no such file or directory', 'command not found', 'cannot', "can't", 'unable', 'invalid', 'corrupted', 'corrupt', 'dead', 'inactive', 'masked', 'oom', 'out of memory', 'exception', 'traceback', 'down', 'offline', 'unhealthy', 'rejected', 'forbidden', 'unauthorized']), 'red');
-  const linuxWarn = rule('Linux warning', words(['warn', 'warning', 'deprecated', 'degraded', 'notice', 'retry', 'retrying', 'pending', 'activating', 'deactivating', 'reloading', 'skipped', 'skipping', 'unknown', 'waiting', 'restarting']), 'yellow');
+  const linuxBad = rule('Linux error', words(['error', 'errors', 'err', 'failed', 'failure', 'fail', 'fatal', 'critical', 'crit', 'emerg', 'alert', 'panic', 'denied', 'refused', 'killed', 'segfault', 'segmentation fault', 'core dumped', 'timeout', 'timed out', 'unreachable', 'not found', 'no such file or directory', 'command not found', 'cannot', "can't", 'unable', 'invalid', 'corrupted', 'corrupt', 'dead', 'inactive', 'masked', 'oom', 'out of memory', 'exception', 'traceback', 'down', 'offline', 'unhealthy', 'rejected', 'forbidden', 'unauthorized', 'CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'OOMKilled', 'Evicted']), 'red');
+  const linuxWarn = rule('Linux warning', words(['warn', 'warning', 'deprecated', 'degraded', 'notice', 'retry', 'retrying', 'pending', 'activating', 'deactivating', 'reloading', 'skipped', 'skipping', 'unknown', 'waiting', 'restarting', 'ContainerCreating', 'Terminating']), 'yellow');
   const linuxGood = rule('Linux ok', words(['ok', 'success', 'successful', 'successfully', 'done', 'passed', 'pass', 'active', 'running', 'started', 'enabled', 'loaded', 'listening', 'listen', 'connected', 'established', 'up', 'online', 'healthy', 'ready', 'completed', 'complete', 'accepted', 'installed', 'exited']), 'green');
 
   const ciscoCommon = [syslog, ciscoErrors, caret, more, description, comment, zeroCounters, sysDate, isoDate, prompt, noKeyword, section, routeCodes, mac, ipv4, ipv6, ifaceLong, ifaceShort, protocols];
+  const general = [systemdOk, systemdFail, systemdWarn, sysDate, isoDate, percent, mac, ipv4, ipv6, userHost, linuxBad, linuxWarn, linuxGood];
+  const network = [systemdOk, systemdFail, systemdWarn, ...ciscoCommon, percent, nxBad, nxGood, bgpBad, netBad, linuxBad, netWarn, linuxWarn, netGood, linuxGood];
+  // In menu order. The ids are stored in sessions: "linux" is the General profile.
   const PROFILES = {
-    'cisco-ios': { name: 'Cisco IOS / IOS-XE (Catalyst)', rules: [...ciscoCommon, bgpBad, netBad, netWarn, netGood] },
-    'cisco-nxos': { name: 'Cisco NX-OS (Nexus)', rules: [...ciscoCommon, nxBad, nxGood, bgpBad, netBad, netWarn, netGood] },
-    linux: { name: 'Linux', rules: [systemdOk, systemdFail, systemdWarn, sysDate, isoDate, percent, mac, ipv4, ipv6, userHost, linuxBad, linuxWarn, linuxGood] },
-    auto: { name: 'Auto', rules: [systemdOk, systemdFail, systemdWarn, ...ciscoCommon, percent, nxBad, nxGood, bgpBad, netBad, linuxBad, netWarn, linuxWarn, netGood, linuxGood] },
+    auto: { name: 'Auto', rules: general, network },
+    linux: { name: 'General', rules: general },
+    'cisco-ios': { name: 'Cisco IOS / IOS-XE', rules: [...ciscoCommon, bgpBad, netBad, netWarn, netGood] },
+    'cisco-nxos': { name: 'Cisco NX-OS', rules: [...ciscoCommon, nxBad, nxGood, bgpBad, netBad, netWarn, netGood] },
     none: { name: 'None', rules: [] },
   };
+
+  // ------------------------------------------- Auto: who is on the other side
+  // "Auto" paints with the general rules until the output looks like a network
+  // device's CLI - its prompt (core-sw01#, R1(config-if)#, RP/0/RSP0/CPU0:pe1#)
+  // or one of its messages (% Invalid input, %LINK-3-UPDOWN:) - and adds the
+  // network rules from then on. A shell prompt (user@host:~$, PS C:\>) brings
+  // the general rules back, so a hop jump host -> device -> exit is followed.
+  const NET_PROMPT = /^(?:RP\/\d+\/\w+\/CPU\d+:)?[A-Za-z][\w.\-]{0,62}(?:\([\w\-\/.:]{1,40}\))?[#>] ?$/;
+  // Shells and interactive programs whose prompts look the same.
+  const NOT_NET = /^(?:(?:ba|da|z|k|c|tc|a|fi|mk|t)?sh(?:-[\d.]+)?|mysql|mariadb|sqlite\d?|sql|sftp|l?ftp|tftp|telnet|gdb|lldb|bc|mongo|redis|cqlsh|beeline|rman|test)[#>] ?$/i;
+  const SHELL_PROMPT = /(?:@[\w.\-]+[^\r\n]*[$#%>]|\$|^PS [^\r\n]*>|^[A-Za-z]:\\[^\r\n]*>) ?$/;
+  const NET_SIGNS = /^\s*% ?(?:Invalid input detected|Incomplete command|Ambiguous command|Unrecognized command)|\bCisco (?:IOS|Nexus|Adaptive Security)|\bNX-OS\b|\bIOS-XE\b|%[A-Z][A-Z0-9_]*-[0-7]-[A-Z0-9_]+:/m;
+  // 'network', 'general' or null (not a prompt) for the text before the cursor.
+  function promptKind(s) {
+    if (NET_PROMPT.test(s)) return NOT_NET.test(s) ? null : 'network';
+    if (SHELL_PROMPT.test(s)) return 'general';
+    return null;
+  }
 
   function compileCustom(list) {
     const out = [];
@@ -139,12 +161,49 @@
       this.altScreen = false;
       this.pending = '';
       this.timer = null;
+      this.mode = 'general'; // Auto: 'general' or 'network'
+      this.lineTail = ''; // the current line so far (plain text): a prompt?
+      this.onMode = null;
       this.setProfile(profile, customRules);
     }
 
     setProfile(profile, customRules) {
       this.profile = PROFILES[profile] ? profile : 'auto';
-      this.rules = [...compileCustom(customRules), ...PROFILES[this.profile].rules];
+      this.custom = compileCustom(customRules);
+      this.applyRules();
+    }
+
+    applyRules() {
+      const p = PROFILES[this.profile];
+      this.rules = [...this.custom, ...(this.mode === 'network' && p.network ? p.network : p.rules)];
+    }
+
+    // A network device on the other side (its profile, or found by Auto).
+    get isNetwork() {
+      return this.profile.startsWith('cisco') || (this.profile === 'auto' && this.mode === 'network');
+    }
+
+    // A new connection: Auto starts over with the general rules.
+    reset() {
+      this.lineTail = '';
+      this.setMode('general');
+    }
+
+    setMode(mode) {
+      if (mode === this.mode) return;
+      this.mode = mode;
+      this.applyRules();
+      if (this.onMode) this.onMode(mode);
+    }
+
+    // Auto: the prompt waiting at the end of a chunk, or a device's message in it.
+    sense(data) {
+      if (this.altScreen) return;
+      const plain = data.replace(ESC_RE, '');
+      const nl = Math.max(plain.lastIndexOf('\n'), plain.lastIndexOf('\r'));
+      this.lineTail = (nl === -1 ? this.lineTail + plain : plain.slice(nl + 1)).slice(-200);
+      const kind = promptKind(this.lineTail) || (NET_SIGNS.test(plain) ? 'network' : null);
+      if (kind) this.setMode(kind);
     }
 
     trackEscape(seq) {
@@ -161,6 +220,7 @@
     // trailing partial word/escape may be held back briefly.
     process(data, flush) {
       clearTimeout(this.timer);
+      if (this.profile === 'auto') this.sense(data);
       let input = this.pending + data;
       this.pending = '';
 
@@ -216,10 +276,25 @@
     }
   }
 
+  // A sample (one command and its output after another) the way a tab would
+  // paint it: with Auto, a prompt at the start of a line switches the rules.
+  function preview(text, profile, custom) {
+    const p = PROFILES[profile] || PROFILES.auto;
+    const own = compileCustom(custom);
+    let rules = [...own, ...p.rules];
+    return text.split('\n').map((line) => {
+      const head = p.network && (/^\S*?[#>$](?= |$)/.exec(line) || /^\S*?[#>]/.exec(line));
+      const kind = head && promptKind(head[0]);
+      if (kind) rules = [...own, ...(kind === 'network' ? p.network : p.rules)];
+      return colorize(line, rules);
+    }).join('\n');
+  }
+
   window.VyttyHighlight = {
     Highlighter,
     PROFILES: Object.fromEntries(Object.entries(PROFILES).map(([k, v]) => [k, v.name])),
     STYLES: Object.keys(SGR),
     colorize: (text, profile, custom) => colorize(text, [...compileCustom(custom), ...(PROFILES[profile] || PROFILES.auto).rules]),
+    preview,
   };
 })();

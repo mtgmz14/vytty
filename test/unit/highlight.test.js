@@ -31,6 +31,7 @@ test('remote colours, full-screen apps and split packets are respected', async (
   hl.process('\x1b[?1049hvim down\x1b[?1049l', (t) => got.push(t));
   assert.ok(got.join('').includes('vim down'), 'alternate screen is not painted');
   got.length = 0;
+  hl.process('\r\ncore-sw01#', () => {}); // Auto: a device prompt brings the interface rules
   const long = `${'x '.repeat(40)}Gigabit`;
   hl.process(long, (t) => got.push(t));
   hl.process('Ethernet1/0/1 up\r\n', (t) => got.push(t));
@@ -50,4 +51,60 @@ test('a long OSC string (tmux copy, window title) split over packets is never pa
   hl.process(osc.slice(0, 400), (t) => got.push(t));
   hl.process(osc.slice(400), (t) => got.push(t));
   assert.strictEqual(got.join(''), osc);
+});
+
+test('Auto: general rules on servers, network rules while a device prompt is on screen', () => {
+  const hl = new H.Highlighter('auto', []);
+  const modes = [];
+  hl.onMode = (m) => modes.push(m);
+  const run = (data) => { const got = []; hl.process(data, (t) => got.push(t)); return got.join(''); };
+  // A server: nothing from the switch rules ("Active" at the end of a line is
+  // a BGP state on a router, "master" / "root" good states).
+  let out = run('Status: Active\r\nOn branch master\r\nroot ok\r\nadmin@web-01:~$ ');
+  assert.doesNotMatch(out, /\x1b\[31mActive/);
+  assert.doesNotMatch(out, /\x1b\[32mmaster/);
+  assert.match(out, /\x1b\[32mok\x1b\[0m/);
+  assert.strictEqual(hl.mode, 'general');
+  assert.strictEqual(hl.isNetwork, false);
+  // ssh from there to a switch: its prompt switches the rules.
+  run('ssh core-sw01\r\nPassword: ');
+  assert.strictEqual(hl.mode, 'general', 'a password prompt says nothing');
+  run('\r\ncore-sw01>');
+  assert.strictEqual(hl.mode, 'network');
+  assert.strictEqual(hl.isNetwork, true);
+  out = run('show ip int brief\r\nGigabitEthernet1/0/1   10.10.0.1   YES manual up   up\r\n');
+  assert.match(out, /\x1b\[34mGigabitEthernet1\/0\/1\x1b\[0m/);
+  run('conf t\r\ncore-sw01(config-if)#');
+  // Back on the server (a coloured prompt): general rules again.
+  run('exit\r\nConnection to core-sw01 closed.\r\n\x1b[01;32madmin@web-01\x1b[00m:\x1b[01;34m~\x1b[00m$ ');
+  assert.strictEqual(hl.mode, 'general');
+  assert.deepStrictEqual(modes, ['network', 'general']);
+  // Shells and programs with a prompt that looks like a device's.
+  for (const p of ['bash-5.1# ', 'sh-4.4# ', 'mysql> ', 'sftp> ', 'SQL> ']) {
+    run(`\r\n${p}`);
+    assert.strictEqual(hl.mode, 'general', p);
+  }
+  // A device's message (e.g. a syslog server's file), then a new connection.
+  run('Dec  9 10:14:02 sw1 %LINK-3-UPDOWN: Interface Gi1/0/7, changed state to down\r\n');
+  assert.strictEqual(hl.mode, 'network');
+  run('\r\nRP/0/RSP0/CPU0:pe1#');
+  assert.strictEqual(hl.mode, 'network');
+  hl.reset();
+  assert.strictEqual(hl.mode, 'general');
+  // A fixed profile never switches.
+  const fixed = new H.Highlighter('linux', []);
+  fixed.process('\r\ncore-sw01#', () => {});
+  assert.strictEqual(fixed.isNetwork, false);
+  assert.strictEqual(new H.Highlighter('cisco-nxos', []).isNetwork, true);
+});
+
+test('profiles: general ones first, the preview follows the prompts', () => {
+  assert.deepStrictEqual(Object.keys(H.PROFILES), ['auto', 'linux', 'cisco-ios', 'cisco-nxos', 'none']);
+  assert.strictEqual(H.PROFILES.linux, 'General');
+  const sample = 'admin@web-01:~$ ufw status\nStatus: Active\nadmin@web-01:~$ ssh core-sw01\ncore-sw01#show ip interface brief\nGigabitEthernet1/0/1   10.10.0.1   YES manual up   up';
+  const out = H.preview(sample, 'auto', []).split('\n');
+  assert.doesNotMatch(out[1], /\x1b\[31mActive/);
+  assert.match(out[4], /\x1b\[34mGigabitEthernet1\/0\/1\x1b\[0m/);
+  assert.doesNotMatch(H.preview(sample, 'linux', []).split('\n')[4], /GigabitEthernet1\/0\/1\x1b/);
+  assert.match(H.colorize('worker-5c 0/1 CrashLoopBackOff 14', 'linux', []), /\x1b\[31mCrashLoopBackOff\x1b\[0m/);
 });

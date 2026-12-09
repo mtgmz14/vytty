@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.16.0 - 2026-12-09
+
+**For any kind of work, not just network gear**
+- Highlighting **Auto** (the default) now uses general rules everywhere: dates, addresses, `user@host`, service and
+  log words, disk usage, and container states (`CrashLoopBackOff`, `OOMKilled`, `ContainerCreating`...). The
+  network device rules (interfaces, up/down, syslog messages, CLI errors) are added only while a router or switch
+  prompt is on screen (`R1#`, `core-sw01(config)#`) and dropped again at a shell prompt, so jump host -> device ->
+  back is followed. On servers, words like "Active", "master" or "backup" are no longer painted as switch states.
+  The status bar shows "Auto · network device" while those rules are on.
+- The profile list starts with Auto and General (the former "Linux"); Cisco IOS / IOS-XE and Cisco NX-OS come
+  after them.
+- Neutral examples throughout: the highlighting preview, theme previews, placeholders (session name, folder,
+  startup commands, notes, snippets, custom rules, NetBox filter, bulk passwords), the logging hint (now behind its
+  "?"), the host key warning and the "Legacy algorithms" hint.
+- New screenshots, README and package descriptions without the Cisco-only angle.
+
 ## 0.15.0 - 2026-12-04
 
 **Split view**

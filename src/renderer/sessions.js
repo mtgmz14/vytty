@@ -235,7 +235,7 @@
   }
 
   async function newFolder(parentId = null) {
-    const r = await inputBox('New folder', 'Folder name', { placeholder: 'e.g. Core switches' });
+    const r = await inputBox('New folder', 'Folder name', { placeholder: 'e.g. Production' });
     if (!r || !r.value.trim()) return;
     App.tree.folders.push({ id: uid(), name: r.value.trim(), parentId });
     collapsed.delete(parentId);
@@ -399,7 +399,7 @@
 
     panes.General = el('div.mpane.active',
       picker,
-      el('div.field-row', field('Name', input('name', { placeholder: 'e.g. core-sw01', autofocus: true })), field('Folder', select('folderId', folderOptions, s.folderId || ''))),
+      el('div.field-row', field('Name', input('name', { placeholder: 'e.g. web-01', autofocus: true })), field('Folder', select('folderId', folderOptions, s.folderId || ''))),
       el('div.field-row', { dataset: { only: 'ssh telnet' } }, field('Host', input('host', { placeholder: 'hostname or IP' })), field('Port', input('port'), null, '.narrow')),
       el('div', { dataset: { only: 'ssh telnet serial' } }, field('Credential', credSel), credHint),
       el('div.field-row', { dataset: { only: 'ssh telnet serial' } },
@@ -426,8 +426,8 @@
     panes.Terminal = el('div.mpane',
       el('div.field-row', field('Syntax highlighting', hlSel), field('Logging', select('logging', [['true', 'Log to the daily file'], ['false', 'Do not log this session']], String(s.logging !== false)))),
       field('Tab color', colors),
-      field('Startup commands', (f.startupCommands = el('textarea.input', { rows: 4, placeholder: 'One command per line, sent after login.\ne.g. terminal length 0', value: s.startupCommands || '' }))),
-      field('Notes', (f.notes = el('textarea.input', { rows: 3, placeholder: 'Anything worth remembering about this device', value: s.notes || '' }))));
+      field('Startup commands', (f.startupCommands = el('textarea.input', { rows: 4, placeholder: 'One command per line, sent after login.\ne.g. cd /var/log', value: s.startupCommands || '' }))),
+      field('Notes', (f.notes = el('textarea.input', { rows: 3, placeholder: 'Anything worth remembering about this host', value: s.notes || '' }))));
     f.startupCommands.value = s.startupCommands || '';
     f.notes.value = s.notes || '';
 

@@ -96,6 +96,7 @@
         return true;
       });
       this.hl = new VyttyHighlight.Highlighter(this.hlProfile, App.settings.highlight.customRules);
+      this.hl.onMode = () => App.emit('tab-state', this); // Auto found a network device, or left it
 
       this.term.onData((d) => this.input(d));
       this.term.onBinary((d) => this.input(d));
@@ -206,6 +207,7 @@
         App.saveTree();
       }
       if (this.everConnected) this.term.write('\r\n\x1b[2m──── reconnecting ────\x1b[0m\r\n');
+      this.hl.reset();
       this.connId = uid();
       byConn.set(this.connId, this);
       this.setState('connecting', 'Connecting…');
