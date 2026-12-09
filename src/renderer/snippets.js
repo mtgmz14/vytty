@@ -20,8 +20,8 @@
 
   async function edit(sn) {
     const isNew = !sn;
-    const name = el('input.input', { type: 'text', value: sn ? sn.name : '', placeholder: 'e.g. Show interfaces', autofocus: true });
-    const text = el('textarea.input', { rows: 6, placeholder: 'show ip interface brief\\n' });
+    const name = el('input.input', { type: 'text', value: sn ? sn.name : '', placeholder: 'e.g. Disk usage', autofocus: true });
+    const text = el('textarea.input', { rows: 6, placeholder: 'df -h\\n' });
     text.value = sn ? sn.text : '';
     const res = await modal({
       title: isNew ? 'New snippet' : 'Edit snippet',

@@ -36,7 +36,7 @@
   // the terminal's folder changes again.
   // Only where SFTP works (a Linux / Unix server) and not on network gear: a
   // router would log the probe as a failed command (TACACS accounting).
-  const probeable = (t) => !String(t.hlProfile || '').startsWith('cisco') && t.sftp && t.sftp.cache.size > 0;
+  const probeable = (t) => !(t.hl && t.hl.isNetwork) && t.sftp && t.sftp.cache.size > 0;
   async function terminalCwd(t) {
     if (t.cwdHint) return t.cwdHint;
     if (t.cwdUnsupported >= 3 || !probeable(t)) return null;

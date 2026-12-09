@@ -167,7 +167,7 @@
         width: 540,
         body: [
           changed
-            ? el('div.notice.danger', { text: `The host key for ${p.host}:${p.port} is different from the one saved earlier. This can mean the device was replaced or re-keyed, or that someone is intercepting the connection.` })
+            ? el('div.notice.danger', { text: `The host key for ${p.host}:${p.port} is different from the one saved earlier. This can mean the host was reinstalled or re-keyed, or that someone is intercepting the connection.` })
             : el('p', { text: `First connection to ${p.host}:${p.port}. Check the fingerprint before trusting it.` }),
           el('div.kv',
             changed ? [el('span.k', { text: 'Saved fingerprint' }), el('span.v.mono', { text: p.previous })] : null,

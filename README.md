@@ -5,8 +5,8 @@
 <h1 align="center">Vytty</h1>
 
 <p align="center">
-  <b>A portable, minimal terminal for network and Linux work.</b><br>
-  SSH · Telnet · Serial · Local shells · SFTP · Encrypted password vault · Daily logs · Cisco / Nexus / Linux highlighting<br>
+  <b>A portable, minimal terminal for servers, devices and everything in between.</b><br>
+  SSH · Telnet · Serial · Local shells · Split view · SFTP · Encrypted password vault · Daily logs · Syntax highlighting<br>
   Imports from MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby and OpenSSH · NetBox sync · Verified updates
 </p>
 
@@ -65,22 +65,25 @@ or rename in Settings (a USB stick works too).
   login. A password saved in the session itself always wins.
 
 **Syntax highlighting**
-- Profiles: **Cisco IOS / IOS-XE (Catalyst)**, **Cisco NX-OS (Nexus)**, **Linux**, **Auto** (all of them) or none
-- Interfaces (`GigabitEthernet1/0/1`, `Te1/1/1`, `Eth1/1`, `Po10`, `Vlan10`, `mgmt0`…), IPv4/IPv6, MAC addresses
-- Up/down/err-disabled/sfpAbsent/notconnect states, syslog mnemonics coloured by severity (`%LINK-3-UPDOWN`)
-- CLI errors (`% Invalid input`), prompts, config sections, `no` commands, descriptions, route codes
-- Linux: `[  OK  ]` / `[FAILED]`, error/warning words, disk usage percentages, dates
+- Dates and times, IPv4 / IPv6 and MAC addresses, `user@host`, `[  OK  ]` / `[FAILED]`, error / warning / success
+  words in logs and service output, disk usage percentages, container states (`CrashLoopBackOff`, `OOMKilled`...)
+- **Auto** (the default) uses these everywhere and adds the network device rules only while a router or switch
+  prompt is on screen (`R1#`, `core-sw01(config-if)#`) - a shell prompt brings the general rules back, so a hop from a
+  jump host to a device and back is followed. Fixed profiles per session or tab: **General**, **Cisco IOS / IOS-XE**,
+  **Cisco NX-OS** or none
+- Network device rules: interfaces (`GigabitEthernet1/0/1`, `Eth1/1`, `Po10`, `Vlan10`…), up / down / err-disabled
+  states, syslog messages coloured by severity (`%LINK-3-UPDOWN`), CLI errors, config sections, route codes
 - Output that is already coloured by the remote side, and full-screen apps (vim, htop, less), are left untouched
 - Custom regex rules with a live preview
 
 **Logging**
-- One log file per device and day: `<data folder>/logs/<hostname>#YYYY-MM-DD.log`
+- One log file per host and day: `<data folder>/logs/<hostname>#YYYY-MM-DD.log`
 - Connection events of every session in `logs/Vytty-events#YYYY-MM-DD.log` and as `[Vytty HH:MM:SS]` lines in the
   terminal: name lookup, the address that answered, server version, algorithms, host key, each login method tried and
   why it failed, errors with a hint, and how long the session lasted
-- The hostname is read from the device prompt (`SW1#`, `SW1(config)#`, `user@host:~$`), so every session to the
-  same device that day **appends** to the same file, with OPEN/CLOSE markers - whether you connected by IP or name.
-  Hopping from a jump host to another device switches to that device's file. Without a recognisable prompt the
+- The hostname is read from the prompt (`user@host:~$`, `[root@db-01 ~]#`, `R1#`), so every session to the same
+  host that day **appends** to the same file, with OPEN/CLOSE markers - whether you connected by IP or name.
+  Hopping from a jump host to another machine switches to that machine's file. Without a recognisable prompt the
   session's host address is used
 - Optional `[HH:MM:SS]` and `[session name]` prefix on every line; escape codes and backspaces are cleaned up
 - Log folder is configurable
@@ -173,7 +176,7 @@ send to your security team.
 
 In MobaXterm, right-click **User sessions → Export all sessions to file** (or a folder → *Export sessions from this folder*) to get a `.mxtsessions` file. In Vytty open **Settings → Import / export → Import MobaXterm sessions…** and pick that file. Folders (including nested ones), hostnames, ports, usernames, private-key paths, SSH gateways and serial parameters are imported in one go, for hundreds of sessions at a time. SSH, Telnet, Serial, Shell and SFTP sessions are mapped; RDP/VNC/browser and other types Vytty does not speak are skipped and counted in the summary.
 
-**Passwords:** MobaXterm session files never contain them — MobaXterm keeps passwords encrypted in the Windows registry, tied to your Windows account. Right after the import Vytty lists the usernames it found (e.g. `admin · 281 sessions`, `cisco · 12 sessions`) and lets you enter **one password per username**; each becomes an *auto* credential, so all 281 `admin` sessions log in with it. You can manage these later in **Settings → Credentials**. For per-host passwords there is also **Add passwords in bulk…**: paste one line per session (`host user password`, `host password`, or `name password`, separated by Tab, comma or two spaces) and Vytty matches each to the imported session and stores it in its own encrypted vault. Or just let Vytty save each password the first time you connect.
+**Passwords:** MobaXterm session files never contain them — MobaXterm keeps passwords encrypted in the Windows registry, tied to your Windows account. Right after the import Vytty lists the usernames it found (e.g. `admin · 281 sessions`, `deploy · 12 sessions`) and lets you enter **one password per username**; each becomes an *auto* credential, so all 281 `admin` sessions log in with it. You can manage these later in **Settings → Credentials**. For per-host passwords there is also **Add passwords in bulk…**: paste one line per session (`host user password`, `host password`, or `name password`, separated by Tab, comma or two spaces) and Vytty matches each to the imported session and stores it in its own encrypted vault. Or just let Vytty save each password the first time you connect.
 
 ## Keyboard shortcuts
 
@@ -260,9 +263,9 @@ Rust command (`crates/vytty-core` holds the logic, `src-tauri` the window).
 ## Po polsku
 
 Vytty to przenośny (portable) terminal SSH / Telnet / Serial i lokalna konsola: drzewo sesji z
-folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni Cisco Catalyst / Nexus / Linux, dzienne
-pliki logów per urządzenie (`hostname#RRRR-MM-DD.log` - wszystkie sesje na to samo urządzenie danego dnia dopisują
-się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, podział ekranu na dwie sesje (przeciągnij zakładkę na połowę okna), panel SFTP
+folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni (logi, usługi, adresy, błędy; reguły dla routerów i
+switchy włączają się same, gdy na ekranie jest ich prompt), dzienne pliki logów per host (`hostname#RRRR-MM-DD.log` -
+wszystkie sesje na ten sam host danego dnia dopisują się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, podział ekranu na dwie sesje (przeciągnij zakładkę na połowę okna), panel SFTP
 podążający za `cd` w terminalu, synchronizacja folderów (pliki, które np. Claude Code tworzy na serwerze, od razu
 trafiają do folderu na Windows), sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,

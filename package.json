@@ -1,8 +1,8 @@
 {
   "name": "vytty",
   "productName": "Vytty",
-  "version": "0.15.0",
-  "description": "Portable SSH / Telnet / Serial terminal with session manager, encrypted password vault, daily logs, Cisco / Linux syntax highlighting and imports from MobaXterm, PuTTY, SecureCRT and mRemoteNG. Rust (Tauri) backend.",
+  "version": "0.16.0",
+  "description": "Portable SSH / Telnet / Serial terminal and local shells with a session manager, split view, SFTP, encrypted password vault, daily logs, syntax highlighting and imports from MobaXterm, PuTTY, SecureCRT, mRemoteNG and Tabby. Rust (Tauri) backend.",
   "author": "Vytty contributors",
   "license": "MIT",
   "homepage": "https://github.com/mtgmz14/vytty",
@@ -11,7 +11,6 @@
     "url": "https://github.com/mtgmz14/vytty.git"
   },
   "keywords": [
-    "cisco",
     "mobaxterm",
     "netbox",
     "portable",
@@ -21,6 +20,7 @@
     "serial",
     "sftp",
     "ssh",
+    "sysadmin",
     "tauri",
     "telnet",
     "terminal"

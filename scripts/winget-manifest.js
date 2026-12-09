@@ -56,18 +56,18 @@ PackageName: Vytty
 PackageUrl: https://github.com/mtgmz14/vytty
 License: MIT
 LicenseUrl: https://github.com/mtgmz14/vytty/blob/main/LICENSE
-ShortDescription: Portable SSH, Telnet and serial terminal with a session manager, encrypted vault and Cisco / Linux highlighting.
+ShortDescription: Portable SSH, Telnet and serial terminal with a session manager, split view, SFTP and an encrypted vault.
 Description: |-
-  Vytty is a portable terminal for network and Linux work: SSH (jump hosts, port forwarding, SFTP), Telnet with
-  auto-login, serial consoles and local shells, a session tree with an encrypted password vault, daily per-device
-  logs, Cisco IOS / NX-OS / Linux syntax highlighting, and imports from MobaXterm, PuTTY, SecureCRT and mRemoteNG.
+  Vytty is a portable terminal for servers, devices and local work: SSH (jump hosts, port forwarding, SFTP), Telnet
+  with auto-login, serial consoles and local shells, a session tree with an encrypted password vault, split view,
+  daily per-host logs, syntax highlighting for logs, services and network devices, and imports from MobaXterm,
+  PuTTY, SecureCRT, mRemoteNG and Tabby.
 Tags:
   - ssh
   - telnet
   - serial
   - terminal
   - sftp
-  - cisco
   - mobaxterm
 ReleaseNotesUrl: https://github.com/mtgmz14/vytty/releases/tag/v${version}
 ManifestType: defaultLocale

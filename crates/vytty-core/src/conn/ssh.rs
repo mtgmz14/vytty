@@ -839,20 +839,20 @@ fn handshake_error(e: anyhow::Error, hs: &Handshake, legacy: bool, ev: &Events) 
             } else {
                 diag(
                     format!("No common {what} algorithm with the server{server} - try \"Legacy algorithms\" in the session"),
-                    Some("older devices (Cisco IOS, old firmware) need the SHA-1 key exchange, CBC ciphers or DSA host keys that \"Legacy algorithms\" turns on"),
+                    Some("older servers and devices (old OpenSSH versions, old firmware) need the SHA-1 key exchange, CBC ciphers or DSA host keys that \"Legacy algorithms\" turns on"),
                 )
             }
         }
         Some(russh::Error::Version) => diag(format!("The server did not answer with an SSH identification{}", hs.not_ssh()), Some("check the port - this does not look like an SSH server")),
         Some(russh::Error::WrongServerSig) => diag("The server's host key signature is wrong", Some("the server may be misconfigured, or someone is intercepting the connection")),
-        Some(russh::Error::Kex | russh::Error::KexInit) => diag(format!("The key exchange with the server{server} failed"), (!legacy).then_some("older devices may need \"Legacy algorithms\" in the session")),
+        Some(russh::Error::Kex | russh::Error::KexInit) => diag(format!("The key exchange with the server{server} failed"), (!legacy).then_some("older servers and devices may need \"Legacy algorithms\" in the session")),
         _ if eof && hs.server_id.is_none() => diag(
             format!("The server closed the connection before identifying itself{}", hs.not_ssh()),
             Some("it may refuse new connections: too many at once (MaxStartups), fail2ban, TCP wrappers or an access list on the device"),
         ),
         _ if eof && !hs.kex_done => diag(
             format!("The server{server} closed the connection during the key exchange"),
-            Some(if legacy { "the server's log says why" } else { "older devices may need \"Legacy algorithms\" in the session; the server's log says why" }),
+            Some(if legacy { "the server's log says why" } else { "older servers and devices may need \"Legacy algorithms\" in the session; the server's log says why" }),
         ),
         _ => e,
     }
@@ -867,7 +867,7 @@ fn timeout_error(hs: &Handshake, timeout: Duration) -> anyhow::Error {
             Some("this may not be an SSH port, or the SSH server is overloaded or blocked by an access list"),
         ),
         None => diag(format!("The server did not identify as SSH within {t}{}", hs.not_ssh()), Some("check the port - this does not look like an SSH server")),
-        Some(id) if !hs.kex_done => diag(format!("Timed out after {t} during the key exchange with {id}"), Some("the server or the network stalls; older devices may need \"Legacy algorithms\"")),
+        Some(id) if !hs.kex_done => diag(format!("Timed out after {t} during the key exchange with {id}"), Some("the server or the network stalls; older servers and devices may need \"Legacy algorithms\"")),
         Some(_) => diag(format!("Timed out after {t} waiting for the login"), Some("the server did not answer the authentication in time")),
     }
 }

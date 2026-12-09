@@ -4,23 +4,26 @@
   const { el, help, icon, modal, confirmBox, inputBox, toast, uid, debounce } = UI;
 
   const SAMPLE = [
-    'root@srv01:~# systemctl status nginx',
-    '     Active: active (running) since 2026-09-26 09:00:00 UTC; 14min ago',
-    '[  OK  ] Started nginx.service   [FAILED] Failed to start backup.service',
+    'admin@web-01:~$ systemctl status nginx',
+    '     Loaded: loaded (/lib/systemd/system/nginx.service; enabled)',
+    '     Active: active (running) since 2026-12-09 08:12:44 UTC; 2h ago',
+    'admin@web-01:~$ journalctl -u shop-api -n 3',
+    'Dec 09 10:02:11 web-01 shop-api[2231]: request from 10.0.2.15 served in 12 ms',
+    'Dec 09 10:02:14 web-01 shop-api[2231]: warning: slow query (1.8 s)',
+    'Dec 09 10:02:15 web-01 shop-api[2231]: error: connection refused (db-01:5432)',
+    '[  OK  ] Started shop-api.service   [FAILED] Failed to start backup.service',
+    'admin@web-01:~$ df -h /',
     '/dev/sda1        50G   46G  4.0G  92% /',
+    'admin@web-01:~$ kubectl get pods',
+    'api-7d9f8c6b5d-2xk4p     1/1   Running            0    3d',
+    'worker-5c7b9d8f4-lm2nt   0/1   CrashLoopBackOff   14   2h',
+    'admin@web-01:~$ ip -br addr show eth0',
+    'eth0   UP   10.0.1.21/24 fe80::5054:ff:fe12:3456/64',
+    'admin@web-01:~$ ssh core-sw01',
     'core-sw01#show ip interface brief',
-    'Interface              IP-Address      OK? Method Status                Protocol',
     'GigabitEthernet1/0/1   10.10.0.1       YES manual up                    up',
     'GigabitEthernet1/0/2   unassigned      YES unset  administratively down down',
-    'Vlan10                 192.168.10.1    YES NVRAM  up                    up',
-    '*Sep 26 09:14:02.113: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down',
-    'core-sw01(config-if)# description Uplink to dist-sw02',
-    'core-sw01(config-if)# no shutdown',
-    '% Invalid input detected at \'^\' marker.',
-    'nexus01# show interface status',
-    'Eth1/1        uplink        connected 1       full    10G     10Gbase-SR',
-    'Eth1/2        --            sfpAbsent 1       auto    auto    --',
-    'vPC Peer-link status: peer adjacency formed ok',
+    '*Dec  9 10:14:02.113: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down',
   ].join('\n');
 
   // Render ANSI SGR text as HTML using the current theme's palette.
@@ -108,7 +111,7 @@
       field('NetBox URL', text('integrations.netbox.url', { placeholder: 'https://netbox.example.com' })),
       field('API token', token, 'Stored encrypted in the vault, never in settings.json.'),
       el('div.field-row',
-        field('Device filter', text('integrations.netbox.deviceFilter', { placeholder: 'status=active&site=waw1&role=switch' }), 'NetBox API query parameters'),
+        field('Device filter', text('integrations.netbox.deviceFilter', { placeholder: 'status=active&site=dc1' }), 'NetBox API query parameters'),
         field('Group into folders by', select('integrations.netbox.groupBy', [['site/role', 'Site / role'], ['site', 'Site'], ['tenant/site', 'Tenant / site'], ['role', 'Role'], ['none', 'No subfolders']]))),
       el('div.field-row',
         field('Connect to', select('integrations.netbox.hostFrom', [['ip', 'Primary IP'], ['dns', 'DNS name of the primary IP'], ['name', 'Device name']])),
@@ -223,7 +226,7 @@
       const paint = () => grid.replaceChildren(...Object.entries(App.themes).map(([id, th]) => el(`div.theme-card${s.theme === id ? '.sel' : ''}`, {
         on: { click: async () => { await App.setTheme(id); paint(); } },
       }, el('div.preview', { style: { background: th.term.background, color: th.term.foreground },
-        html: `<span style="color:${th.term.green}">user@host</span>:<span style="color:${th.term.blue}">~</span>$ ls<br><span style="color:${th.term.cyan}">10.0.0.1</span> <span style="color:${th.term.red}">down</span> <span style="color:${th.term.green}">up</span>` }),
+        html: `<span style="color:${th.term.green}">user@host</span>:<span style="color:${th.term.blue}">~</span>$ ls<br><span style="color:${th.term.blue}">docs</span>  <span style="color:${th.term.green}">run.sh</span>  <span style="color:${th.term.red}">db.tgz</span>` }),
       el('div.tname', { text: th.name, style: { background: th.ui.panel, color: th.ui.text } }))));
       paint();
       const styles = el('div.segmented', Object.entries(VYTTY_UI_STYLES).map(([id, st]) => el(`button${(s.uiStyle || 'minimal') === id ? '.active' : ''}`, {
@@ -266,7 +269,7 @@
       const preview = el('div.hl-preview', { style: { background: App.theme.term.background, color: App.theme.term.foreground } });
       const profileSel = el('select.input', Object.entries(VyttyHighlight.PROFILES).map(([k, n]) => el('option', { value: k, text: n })));
       profileSel.value = s.highlight.defaultProfile;
-      const refresh = () => { preview.innerHTML = ansiToHtml(VyttyHighlight.colorize(SAMPLE, profileSel.value, s.highlight.customRules)); };
+      const refresh = () => { preview.innerHTML = ansiToHtml(VyttyHighlight.preview(SAMPLE, profileSel.value, s.highlight.customRules)); };
       profileSel.addEventListener('change', () => { set('highlight.defaultProfile', profileSel.value); refresh(); });
 
       const rulesBox = el('div');
@@ -275,7 +278,7 @@
         rulesBox.replaceChildren(...s.highlight.customRules.map((r) => {
           const en = el('input', { type: 'checkbox', checked: r.enabled !== false, title: 'Enabled' });
           const name = el('input.input', { type: 'text', value: r.name || '', placeholder: 'Name' });
-          const pat = el('input.input.mono', { type: 'text', value: r.pattern || '', placeholder: 'Regex, e.g. \\bVLAN\\d+\\b', spellcheck: false });
+          const pat = el('input.input.mono', { type: 'text', value: r.pattern || '', placeholder: 'Regex, e.g. \\bORDER-\\d+\\b', spellcheck: false });
           const style = el('select.input', styleOptions.map((o) => el('option', { value: o, text: o })));
           style.value = r.style || 'yellow';
           const upd = () => {
@@ -294,7 +297,7 @@
       return [
         el('h3', { text: 'Syntax highlighting' }),
         enabled,
-        field('Default profile for new sessions', profileSel, 'Each session can override it; the status bar switches it per tab.'),
+        field('Default profile for new sessions', profileSel, 'Auto: general highlighting (logs, services, addresses, errors); network device rules are added while a router or switch prompt (e.g. R1#) is on screen. Each session can override it; the status bar switches it per tab.'),
         el('h4', { text: 'Preview' }), preview,
         el('h4', { text: 'Custom rules (applied before the built-in ones)' }),
         rulesBox,
@@ -307,8 +310,7 @@
       const dir = text('logging.dir', { placeholder: App.info.logDir });
       return [
         el('h3', { text: 'Session logging' }),
-        el('div.notice.info', { text: 'Every device gets one file per day: hostname#YYYY-MM-DD.log. The hostname is read from the device prompt (e.g. SW1#, user@host:~$), so all sessions to the same device that day append to the same file, with open/close markers. If no prompt is recognised the session\'s host address is used. Escape codes are stripped.' }),
-        check('logging.enabled', 'Log session output'),
+        check('logging.enabled', 'Log session output', 'One file per host and day: hostname#YYYY-MM-DD.log. The hostname is read from the prompt (e.g. user@host:~$, R1#), so all sessions to the same host that day append to the same file, with open/close markers. Without a recognised prompt the session\'s address is used. Escape codes are stripped.'),
         field('Log folder', el('div.with-btn', dir, el('button.btn', { type: 'button', on: { click: async () => { const p = await vytty.dialog.openDir(); if (p) { dir.value = p; set('logging.dir', p); } } } }, 'Browse'),
           el('button.btn', { type: 'button', on: { click: () => vytty.logs.open() } }, 'Open')), 'Leave empty for the data folder'),
         check('logging.timestamps', 'Prefix every line with a timestamp [HH:MM:SS]'),
@@ -470,7 +472,7 @@
       toast('Unlock the vault first (status bar) to store passwords', 'error');
       return;
     }
-    const ta = el('textarea.input', { rows: 10, spellcheck: false, placeholder: 'core-sw01\tadmin\tS3cret!\n10.0.0.2, admin, hunter2\nweb-prod-01   r00tpass', style: { fontFamily: 'var(--mono)' } });
+    const ta = el('textarea.input', { rows: 10, spellcheck: false, placeholder: 'web-01\tadmin\tS3cret!\n10.0.0.2, admin, hunter2\ndb-01   r00tpass', style: { fontFamily: 'var(--mono)' } });
     const res = await modal({
       title: 'Add passwords in bulk',
       width: 560,
