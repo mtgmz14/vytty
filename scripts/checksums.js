@@ -9,7 +9,7 @@ const path = require('path');
 const V = require('./lib/update-verify');
 const KEYS = require('./lib/update-keys');
 
-const RELEASE_FILE = /^Vytty-.*\.(exe|AppImage)$/i;
+const RELEASE_FILE = /^Vytty-.*\.(exe|msi|AppImage)$/i;
 
 async function main() {
   const dir = path.resolve(process.argv[2] || 'dist');

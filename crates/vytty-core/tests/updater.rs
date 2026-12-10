@@ -58,7 +58,7 @@ fn tmp() -> PathBuf {
 }
 
 fn launch_appimage(file: &Path) -> Launch {
-    Launch { exe: PathBuf::from("/tmp/.mount_x/vytty"), packaged: true, smoke_test: false, appimage: Some(file.to_path_buf()), env_data_dir: None, windows: false }
+    Launch { exe: PathBuf::from("/tmp/.mount_x/vytty"), packaged: true, smoke_test: false, appimage: Some(file.to_path_buf()), env_data_dir: None, windows: false, msi: false }
 }
 
 struct Release {
@@ -168,7 +168,7 @@ async fn unsigned_release_is_a_manual_download_and_dev_builds_never_update() {
 }
 
 fn launch_windows(exe: &Path) -> Launch {
-    Launch { exe: exe.to_path_buf(), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows: true }
+    Launch { exe: exe.to_path_buf(), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows: true, msi: false }
 }
 
 #[test]
@@ -230,4 +230,54 @@ fn cleanup_after_electron_folder_update_keeps_everything_else() {
     assert!(exe.exists() && dir.join("my-notes.txt").exists() && paths.vault.exists());
     assert!(paths.data_dir.join("keep.vytty-old").exists(), "VyttyData is never touched");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn msi_install_gets_the_package_and_hands_it_to_msiexec() {
+    let dir = tmp();
+    let exe = dir.join("Program Files").join("Vytty").join("Vytty.exe");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"installed").unwrap();
+    let paths = Paths::new(dir.join("data"));
+    paths.ensure_dirs().unwrap();
+    let staging = dir.join("Temp").join("vytty-update");
+    let mut launch = launch_windows(&exe);
+    launch.msi = true;
+    let (sk, pk) = keypair();
+
+    // A release without a package: only the download page.
+    let rel = release("Vytty-0.11.0-portable.exe", b"exe", &sk, false).await;
+    let up = Updater::new(launch.clone(), paths.clone(), "0.10.0").with_endpoints(&format!("{}/api", rel.base), &rel.base, vec![pk.clone()]).with_staging(staging.clone());
+    let info = up.check().await.unwrap();
+    assert_eq!(info["mode"], json!("msi"));
+    assert_eq!(info["canInstall"], json!(false), "{info}");
+
+    let body = b"package ".repeat(1000);
+    let rel = release("Vytty-0.11.0.msi", &body, &sk, false).await;
+    let up = Updater::new(launch.clone(), paths.clone(), "0.10.0").with_endpoints(&format!("{}/api", rel.base), &rel.base, vec![pk]).with_staging(staging.clone());
+    let info = up.check().await.unwrap();
+    assert_eq!(info["asset"]["name"], json!("Vytty-0.11.0.msi"));
+    assert_eq!(info["canInstall"], json!(true), "{info}");
+    up.download(|_, _, _| {}).await.unwrap();
+    let package = staging.join("Vytty-0.11.0.msi");
+    assert_eq!(std::fs::read(&package).unwrap(), body);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"installed", "the program is left to msiexec");
+    assert_eq!(std::fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1, "nothing is written next to the program");
+
+    let relaunch = up.install().unwrap();
+    assert_eq!(relaunch.exe, exe);
+    assert_eq!(relaunch.msi.as_deref(), Some(package.as_path()));
+    let cmd = relaunch.command(77);
+    assert!(cmd.get_program().to_string_lossy().to_lowercase().ends_with("cmd.exe"));
+    assert!(cmd.get_envs().any(|(k, v)| k == "VYTTY_MSI" && v == Some(package.as_os_str())));
+    assert!(cmd.get_envs().any(|(k, v)| k == "VYTTY_EXE" && v == Some(exe.as_os_str())));
+
+    // The new version has started: the package goes, the program stays.
+    let up2 = Updater::new(launch, paths.clone(), "0.11.0").with_staging(staging.clone());
+    let removed = up2.cleanup();
+    assert!(removed.contains(&staging), "{removed:?}");
+    assert!(!staging.exists() && exe.exists());
+    assert!(!paths.update_state.exists());
+    let _ = std::fs::remove_dir_all(dir);
+    drop(rel.routes);
 }

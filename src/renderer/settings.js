@@ -58,6 +58,7 @@
   const INSTALL_LABEL = {
     portable: 'Portable .exe - updates itself',
     folder: 'Vytty.exe in a folder - updates itself',
+    msi: 'Installed (MSI, Program Files) - updates itself',
     appimage: 'AppImage - updates itself',
     winget: 'Installed with winget - update with: winget upgrade mtgmz14.Vytty',
     store: 'Microsoft Store - updated by the Store',

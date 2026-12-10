@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.17.0 - 2026-12-10
+
+**Windows installer (MSI)**
+- New `Vytty-0.17.0.msi` next to the portable `.exe`: installs the same program into `C:\Program Files\Vytty`, adds
+  a Start menu entry (so Windows search and launchers such as Fluent Search or PowerToys Run find it) and an entry in
+  Settings → Apps to uninstall it. Sessions, settings, the vault and logs stay in the same data folder
+  (`Documents\Vytty`), so switching between the portable copy and the installed one needs nothing else. IT can
+  roll it out silently: `msiexec /i Vytty-0.17.0.msi /qn`.
+- The in-app updater works for the installed copy: it downloads the new `.msi`, checks it against the signed
+  checksums like every other update, and hands it to Windows Installer; Windows asks for administrator permission,
+  replaces the old version and Vytty starts again (if the permission prompt is cancelled, the old version starts
+  again). Settings → About shows "Installed (MSI, Program Files)".
+- The installed copy groups its window under a Vytty icon pinned to the taskbar, also after an update.
+- The release workflow builds the package from the same `Vytty.exe` as the portable file and tests it on Windows:
+  an older version is installed, upgraded the way the updater does it, started and uninstalled again.
+
 ## 0.16.0 - 2026-12-09
 
 **For any kind of work, not just network gear**

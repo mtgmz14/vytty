@@ -7,6 +7,7 @@ pub mod exporters;
 pub mod http;
 pub mod importers;
 pub mod logger;
+pub mod msi;
 pub mod netbox;
 pub mod paths;
 pub mod remember;

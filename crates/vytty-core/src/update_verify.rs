@@ -150,12 +150,13 @@ pub fn expected_hash(sums_text: &str, signature: &str, keys: &[String], asset_na
     Ok(hash.clone())
 }
 
-/// The release asset for an install mode ("portable", "folder", "appimage").
+/// The release asset for an install mode ("portable", "folder", "msi", "appimage").
 pub fn asset_name_for(mode: &str, version: &str) -> Option<String> {
     let v = version.trim_start_matches(['v', 'V']);
     match mode {
         "portable" => Some(format!("Vytty-{v}-portable.exe")),
         "folder" => Some(format!("Vytty-{v}-win-x64.zip")),
+        "msi" => Some(format!("Vytty-{v}.msi")),
         "appimage" => Some(format!("Vytty-{v}.AppImage")),
         _ => None,
     }
@@ -220,6 +221,8 @@ mod tests {
     fn names() {
         assert_eq!(asset_name_for("portable", "v0.11.0").unwrap(), "Vytty-0.11.0-portable.exe");
         assert_eq!(asset_name_for("folder", "0.11.0").unwrap(), "Vytty-0.11.0-win-x64.zip");
+        assert_eq!(asset_name_for("msi", "v0.17.0").unwrap(), "Vytty-0.17.0.msi");
+        assert!(!is_old_build_name("Vytty-0.17.0.msi"), "a package is never deleted next to the program");
         assert!(is_old_build_name("Vytty-0.10.0-portable.exe"));
         assert!(is_old_build_name("Vytty-1.0.0-beta.1.AppImage"));
         assert!(!is_old_build_name("Vytty.exe"));

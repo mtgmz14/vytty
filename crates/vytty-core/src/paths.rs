@@ -48,6 +48,9 @@ pub enum InstallMode {
     AppImage,
     /// Installed with winget: updated by winget.
     Winget,
+    /// Windows, installed from the MSI package (Program Files): updated by
+    /// running the new package (see msi.rs).
+    Msi,
 }
 
 impl InstallMode {
@@ -57,6 +60,7 @@ impl InstallMode {
             InstallMode::Folder => "folder",
             InstallMode::AppImage => "appimage",
             InstallMode::Winget => "winget",
+            InstallMode::Msi => "msi",
         }
     }
 }
@@ -71,18 +75,24 @@ pub struct Launch {
     pub appimage: Option<PathBuf>,
     pub env_data_dir: Option<PathBuf>,
     pub windows: bool,
+    /// Installed from the MSI package: the program is in the folder Windows
+    /// Installer has on record for Vytty.
+    pub msi: bool,
 }
 
 impl Launch {
     pub fn from_env(packaged: bool) -> Self {
         let args: Vec<String> = std::env::args().collect();
+        let exe = std::env::current_exe().unwrap_or_default();
+        let msi = cfg!(windows) && packaged && crate::msi::is_installed(&exe, &crate::msi::install_dirs());
         Launch {
-            exe: std::env::current_exe().unwrap_or_default(),
+            exe,
             packaged,
             smoke_test: args.iter().any(|a| a == "--smoke-test"),
             appimage: std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             env_data_dir: std::env::var_os("VYTTY_DATA_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             windows: cfg!(windows),
+            msi,
         }
     }
 
@@ -101,6 +111,9 @@ impl Launch {
         if self.windows {
             if is_winget_path(&self.exe) {
                 return Some(InstallMode::Winget);
+            }
+            if self.msi {
+                return Some(InstallMode::Msi);
             }
             let full = self.exe.to_string_lossy();
             let name = full.rsplit(['\\', '/']).next().unwrap_or("");
@@ -173,7 +186,7 @@ mod tests {
     use super::*;
 
     fn launch(exe: &str, windows: bool) -> Launch {
-        Launch { exe: PathBuf::from(exe), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows }
+        Launch { exe: PathBuf::from(exe), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows, msi: false }
     }
 
     #[test]
@@ -184,6 +197,11 @@ mod tests {
             launch(r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\mtgmz14.Vytty_x\Vytty.exe", true).install_mode(),
             Some(InstallMode::Winget)
         );
+        let mut installed = launch(r"C:\Program Files\Vytty\Vytty.exe", true);
+        assert_eq!(installed.install_mode(), Some(InstallMode::Folder));
+        installed.msi = true;
+        assert_eq!(installed.install_mode(), Some(InstallMode::Msi));
+        assert_eq!(installed.user_file(), PathBuf::from(r"C:\Program Files\Vytty\Vytty.exe"));
         let mut l = launch("/tmp/.mount_x/vytty", false);
         assert_eq!(l.install_mode(), None);
         l.appimage = Some(PathBuf::from("/home/me/Apps/Vytty-0.11.0.AppImage"));

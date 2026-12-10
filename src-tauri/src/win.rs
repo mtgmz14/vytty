@@ -1,5 +1,6 @@
 //! Windows-only pieces: the WebView2 check, a message box for fatal errors,
-//! process liveness for the updater hand-over, and the paths of files dropped
+//! process liveness for the updater hand-over, the taskbar ID of an installed
+//! copy, and the paths of files dropped
 //! on the page (WebView2 hands them over for File objects the page posts with
 //! chrome.webview.postMessageWithAdditionalObjects).
 use crate::App;
@@ -23,6 +24,14 @@ pub fn message_box(title: &str, text: &str) {
     unsafe {
         MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONERROR);
     }
+}
+
+/// The ID the Start menu shortcut of the MSI package carries: with it, the
+/// window of a copy started some other way (e.g. after an update) goes onto a
+/// pinned Vytty taskbar button instead of a button of its own.
+pub fn set_app_id(id: &str) {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(id)) };
 }
 
 pub fn process_alive(pid: u32) -> bool {

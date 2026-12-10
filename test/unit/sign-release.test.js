@@ -66,7 +66,7 @@ test('sign-release: refuses tampered, unlisted, missing and mislabelled files', 
   fs.writeFileSync(path.join(r.dir, 'notes.txt'), 'extra');
   await assert.rejects(check({ assetNames: [...r.names, 'notes.txt'] }), /notes\.txt is not listed in SHA256SUMS\.txt/);
 
-  assert.deepStrictEqual(S.requiredAssets(VERSION), [`Vytty-${VERSION}-portable.exe`, `Vytty-${VERSION}.AppImage`], 'no zip in a release');
+  assert.deepStrictEqual(S.requiredAssets(VERSION), [`Vytty-${VERSION}-portable.exe`, `Vytty-${VERSION}.msi`, `Vytty-${VERSION}.AppImage`], 'no zip in a release');
   const withoutExe = r.names.filter((n) => !n.endsWith('.exe'));
   await assert.rejects(check({ assetNames: withoutExe }), (err) => /Vytty-9\.9\.9-portable\.exe is missing from the release/.test(err.message)
     && /SHA256SUMS\.txt lists Vytty-9\.9\.9-portable\.exe, which is not in the release/.test(err.message));

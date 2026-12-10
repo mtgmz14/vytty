@@ -6,7 +6,8 @@ name: Build & release
 # test of the real app on Linux and on Windows, the Windows core tests (DPAPI,
 # the OpenSSH agent), and the Windows and Linux release builds, each started
 # once as a smoke test.
-# Tags v*: the release builds, their smoke tests, signed checksums for the
+# Tags v*: the release builds (portable .exe, MSI installer, AppImage), their
+# smoke tests (the MSI also installed, upgraded and removed), signed checksums for the
 # in-app updater, build provenance attestations and the GitHub release. The
 # tests are not run twice: the push of the same commit to main runs them, and
 # the tag run waits for their result (a tag on a commit without such a run runs
@@ -288,6 +289,40 @@ jobs:
       - name: Package (portable .exe)
         run: node scripts/package-win.js dist/win-unpacked/Vytty.exe
 
+      # The installer: the same (signed) Vytty.exe in Program Files, a Start menu
+      # entry, Settings -> Apps. Plus a package with an older version number for
+      # the upgrade test below.
+      - name: Package (MSI installer)
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          Copy-Item dist\win-unpacked\Vytty.exe target\release\vytty.exe -Force
+          npx tauri bundle --bundles msi --ci --config src-tauri/tauri.msi.conf.json
+          if ($LASTEXITCODE -ne 0) { throw 'tauri bundle failed' }
+          Copy-Item "target\release\bundle\msi\Vytty_${version}_x64_en-US.msi" "dist\Vytty-$version.msi"
+          Set-Content "$env:RUNNER_TEMP\older.json" '{ "version": "0.0.1" }'
+          npx tauri bundle --bundles msi --ci --config src-tauri/tauri.msi.conf.json --config "$env:RUNNER_TEMP\older.json"
+          if ($LASTEXITCODE -ne 0) { throw 'tauri bundle (older version) failed' }
+          Get-Item dist\*.msi, target\release\bundle\msi\*.msi | Format-Table Name, Length -AutoSize
+
+      # SignPath signs Vytty.exe above (inside the package too); the package
+      # itself is signed with a certificate file or Azure.
+      - name: Sign the MSI (certificate file / Azure)
+        if: env.VYTTY_SIGN == 'true'
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          $version = node -p "require('./package.json').version"
+          node scripts/sign-win.js "dist/Vytty-$version.msi"
+
       - name: Smoke test (the app starts, loads its UI and exits)
         shell: pwsh
         run: |
@@ -299,11 +334,53 @@ jobs:
           Get-AuthenticodeSignature $exe | Format-Table Status, SignerCertificate, Path -AutoSize
           Get-Item $exe | Select-Object Name, Length, @{ n = 'Version'; e = { $_.VersionInfo.ProductVersion } } | Format-Table -AutoSize
 
+      # The package the way users and the in-app updater use it: an older
+      # version installed, upgraded with msiexec /passive (what the updater
+      # runs), the installed copy started, then removed again.
+      - name: MSI test (install, upgrade, start, uninstall)
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          $msi = (Get-Item "dist\Vytty-$version.msi").FullName
+          $older = (Get-Item 'target\release\bundle\msi\Vytty_0.0.1_x64_en-US.msi').FullName
+          $exe = "$env:ProgramFiles\Vytty\Vytty.exe"
+          $lnk = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Vytty\Vytty.lnk"
+          function Msi([string]$what, [string[]]$msiArgs) {
+            $log = "$env:RUNNER_TEMP\msi-$what.log"
+            $p = Start-Process msiexec.exe -ArgumentList ($msiArgs + @('/norestart', '/l*v', "`"$log`"")) -Wait -PassThru
+            if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "msiexec ($what) failed with exit code $($p.ExitCode)" }
+          }
+          function Installed { @(Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall | Get-ItemProperty | Where-Object DisplayName -eq 'Vytty') }
+
+          Msi 'older' @('/i', "`"$older`"", '/qn')
+          if ((Installed).Count -ne 1) { throw 'the older package is not listed in the installed apps' }
+          Msi 'upgrade' @('/i', "`"$msi`"", '/passive')
+          $apps = Installed
+          $apps | Format-List DisplayName, DisplayVersion, Publisher, InstallLocation
+          if ($apps.Count -ne 1) { throw "$($apps.Count) Vytty entries in the installed apps after the upgrade" }
+          if ($apps[0].DisplayVersion -ne $version) { throw "version $($apps[0].DisplayVersion) installed, expected $version" }
+          if (-not (Test-Path $exe)) { throw "$exe is missing" }
+          if (-not (Test-Path $lnk)) { throw "$lnk is missing" }
+
+          # The installed copy knows it came from the package (it updates with the next one).
+          $out = "$env:RUNNER_TEMP\smoke-msi.txt"
+          $p = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru -RedirectStandardOutput $out
+          $said = "$(Get-Content $out -Raw)".Trim()
+          if ($p.ExitCode -ne 0) { throw "the installed copy failed its smoke test (exit $($p.ExitCode)): $said" }
+          if ($said -ne "SMOKE OK $version msi") { throw "the installed copy says '$said', expected 'SMOKE OK $version msi'" }
+
+          Msi 'uninstall' @('/x', "`"$msi`"", '/qn')
+          if ((Installed).Count -ne 0) { throw 'still listed in the installed apps after uninstalling' }
+          if (Test-Path "$env:ProgramFiles\Vytty") { throw "$env:ProgramFiles\Vytty is left behind" }
+          if (Test-Path $lnk) { throw 'the Start menu shortcut is left behind' }
+          Get-AuthenticodeSignature $msi | Format-Table Status, SignerCertificate, Path -AutoSize
+
       - uses: actions/upload-artifact@v7
         with:
           name: vytty-windows
           path: |
             dist/Vytty-*-portable.exe
+            dist/Vytty-*.msi
           if-no-files-found: error
           retention-days: ${{ !startsWith(github.ref, 'refs/tags/v') && '14' || '' }}
 
