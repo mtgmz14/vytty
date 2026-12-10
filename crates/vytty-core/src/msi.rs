@@ -146,35 +146,68 @@ mod tests {
         assert_eq!(c.get_current_dir(), Some(Path::new("/t/vytty-update")));
     }
 
-    /// The real cmd.exe with stand-ins for msiexec and Vytty, in a folder whose
-    /// name has a space and an &.
+    /// The real cmd.exe with stand-ins for msiexec.exe and Vytty.exe (a small
+    /// program built here with rustc that writes down how it was started), in
+    /// a folder whose name has a space, &, %, ! and brackets.
     #[cfg(windows)]
     #[test]
     fn cmd_waits_for_msiexec_then_starts_vytty() {
-        let dir = std::env::temp_dir().join(format!("vytty msi & co {}", crate::util::uid()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let msiexec = dir.join("msiexec.cmd");
-        let exe = dir.join("Vytty.cmd");
-        let msi = dir.join("Vytty-1.0.0.msi");
-        std::fs::write(&msi, b"package").unwrap();
-        // `exit` closes the window `start` opens for a batch file.
-        std::fs::write(&msiexec, "@echo off\r\nping -n 2 127.0.0.1 >nul\r\n>\"%~dp0msiexec.txt\" echo %*\r\nexit\r\n").unwrap();
-        std::fs::write(&exe, "@echo off\r\nif exist \"%~dp0msiexec.txt\" (>\"%~dp0started.txt\" echo after %*) else (>\"%~dp0started.txt\" echo before %*)\r\n>>\"%~dp0started.txt\" echo \"%CD%\"\r\nexit\r\n").unwrap();
-        let status = install_command_with(Path::new(r"C:\Windows\System32\cmd.exe"), &msiexec, &msi, &exe, 4242).status().unwrap();
-        assert!(status.success());
-        let started = dir.join("started.txt");
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !started.exists() && std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        use std::time::{Duration, Instant};
+        const FAKE: &str = r#"fn main() {
+    let me = std::env::current_exe().unwrap();
+    let msiexec_done = me.with_file_name("msiexec.txt").exists();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let text = format!("{}\n{}\n{}\n", args.join("|"), std::env::current_dir().unwrap().display(), msiexec_done);
+    std::fs::write(me.with_extension("tmp"), text).unwrap();
+    std::fs::rename(me.with_extension("tmp"), me.with_extension("txt")).unwrap();
+}
+"#;
+        let build = std::env::temp_dir().join(format!("vytty-fake-{}", crate::util::uid()));
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("fake.rs"), FAKE).unwrap();
+        let fake = build.join("fake.exe");
+        let built = Command::new("rustc").arg(build.join("fake.rs")).arg("-o").arg(&fake).current_dir(&build).status();
+        if !built.map(|s| s.success()).unwrap_or(false) {
+            assert!(std::env::var_os("CI").is_none(), "rustc could not build the stand-in");
+            eprintln!("rustc not available: skipped");
+            return;
         }
-        let args = std::fs::read_to_string(dir.join("msiexec.txt")).unwrap();
-        assert_eq!(args.trim(), format!("/i \"{}\" /passive /norestart", msi.display()));
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let s = std::fs::read_to_string(&started).unwrap();
-        let mut lines = s.lines();
-        assert_eq!(lines.next().unwrap().trim(), "after --vytty-wait-pid=4242", "{s}");
-        let cwd = key(lines.next().unwrap().trim().trim_matches('"'));
-        assert!(cwd.ends_with(&key(&dir.file_name().unwrap().to_string_lossy())), "started in {cwd}");
+        let dir = std::env::temp_dir().join(format!("vytty msi & (100%)! {}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (msiexec, exe, msi) = (dir.join("msiexec.exe"), dir.join("Vytty.exe"), dir.join("Vytty-1.0.0.msi"));
+        std::fs::copy(&fake, &msiexec).unwrap();
+        std::fs::copy(&fake, &exe).unwrap();
+        std::fs::write(&msi, b"package").unwrap();
+
+        let mut child = install_command_with(Path::new(r"C:\Windows\System32\cmd.exe"), &msiexec, &msi, &exe, 4242).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                panic!("cmd did not finish within 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(status.success());
+        let started = dir.join("Vytty.txt");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !started.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let name = key(&dir.file_name().unwrap().to_string_lossy());
+        let m = std::fs::read_to_string(dir.join("msiexec.txt")).unwrap();
+        let m: Vec<&str> = m.lines().collect();
+        assert_eq!(m[0], format!("/i|{}|/passive|/norestart", msi.display()), "msiexec got {m:?}");
+        let v = std::fs::read_to_string(&started).unwrap();
+        let v: Vec<&str> = v.lines().collect();
+        assert_eq!(v[0], "--vytty-wait-pid=4242", "Vytty got {v:?}");
+        assert!(key(v[1]).ends_with(&name), "Vytty started in {}", v[1]);
+        assert_eq!(v[2], "true", "Vytty started before msiexec was done");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&build);
     }
 }
