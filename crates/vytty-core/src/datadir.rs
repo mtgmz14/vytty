@@ -559,7 +559,7 @@ mod tests {
             for d in ["apps", "home/Documents", "home/.local/share", "home/.config", "home/AppData/Local"] {
                 fs::create_dir_all(root.join(d)).unwrap();
             }
-            let launch = Launch { exe: root.join("apps/Vytty.exe"), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows: false };
+            let launch = Launch { exe: root.join("apps/Vytty.exe"), packaged: true, smoke_test: false, appimage: None, env_data_dir: None, windows: false, msi: false };
             fs::write(&launch.exe, b"exe").unwrap();
             let dirs = UserDirs {
                 documents: Some(root.join("home/Documents")),

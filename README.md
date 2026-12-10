@@ -15,9 +15,10 @@
 </p>
 
 Vytty takes the parts of MobaXterm and SecureCRT that you use every day and leaves out the rest. It is one
-small portable executable written in Rust: no installer, no registry, nothing unpacked, no folder next to the `.exe`.
-Sessions, settings, the vault and logs all live in one data folder - `Documents\Vytty` by default - that you can move
-or rename in Settings (a USB stick works too).
+small executable written in Rust. Run it portable (no installer, no registry, nothing unpacked, no folder next to the
+`.exe`) or install it with the MSI package (Program Files and a Start menu entry). Either way, sessions, settings,
+the vault and logs all live in one data folder - `Documents\Vytty` by default - that you can move or rename in
+Settings (a USB stick works too).
 
 ## Features
 
@@ -133,6 +134,7 @@ Grab a file from the [Releases](https://github.com/mtgmz14/vytty/releases) page:
 | File | |
 | --- | --- |
 | `Vytty-x.y.z-portable.exe` | Windows: the program itself, one file. Put it in a folder of its own (e.g. `C:\Tools\Vytty`) and run it |
+| `Vytty-x.y.z.msi` | Windows installer: the same program in `C:\Program Files\Vytty`, with a Start menu entry (found by Windows search and launchers such as Fluent Search or PowerToys Run) and an entry in Settings → Apps to uninstall it |
 | `Vytty-x.y.z.AppImage` | Linux |
 
 The first start creates the data folder `Documents\Vytty` (`~/Documents/Vytty` on Linux) and asks you to set up the
@@ -148,7 +150,10 @@ is installed only when its SHA-256 matches the release's checksum list *and* tha
 signature from the key built into Vytty - a modified or corrupted file is refused. `Vytty-x.y.z-portable.exe` is not
 replaced while in use: the new version is saved next to it and started, and the old file is removed after the new
 version has started (a renamed copy such as `Vytty.exe` is swapped in place). No helper programs or scripts are
-involved. In **Settings → About** you can switch to *Only
+involved. A copy installed from the MSI downloads the new `Vytty-x.y.z.msi` (to `%TEMP%`, checked the same way) and
+hands it to Windows Installer (`msiexec /passive`, started by a one-line `cmd` that waits for it and then starts Vytty
+again): Windows asks for administrator permission and replaces the old version. If you cancel, the old version
+starts again. In **Settings → About** you can switch to *Only
 tell me* (Vytty never downloads anything - the right choice on managed work PCs) or turn the check off. Copies
 installed with winget are updated with `winget upgrade`.
 
@@ -237,10 +242,12 @@ npm run test:rust    # backends against test SSH / Telnet servers, importers, va
 npm test             # UI and release tooling tests
 npm run test:e2e     # end-to-end: drives the real app (Linux: run it under xvfb-run)
 npm run dist:win     # dist/Vytty-<version>-portable.exe
+npm run dist:msi     # the MSI installer in target/release/bundle/msi (Windows; WiX is downloaded by Tauri)
 npm run dist:linux   # an AppImage in target/release/bundle/appimage
 ```
 
-Pushing a `v*` tag runs the tests, builds Windows and Linux binaries, starts each one once as a smoke test, attests
+Pushing a `v*` tag runs the tests, builds the Windows (portable and MSI) and Linux binaries, starts each one once as
+a smoke test (the MSI is also installed over an older version and removed again), attests
 the build provenance and creates the release. The updater's signing key is kept offline, so the release waits as a
 draft until `npm run release:sign -- v<version>` - run where the key is kept - has checked every file against the
 checksum list and its provenance, signed the list and published the release. With the repository secret
@@ -274,7 +281,10 @@ SecureCRT, mRemoteNG, Tabby (profile, grupy, hasła i klucze z sejfu Tabby, usta
 `~/.ssh/config` i CSV, eksport do `ssh_config`, CSV i inwentarza Ansible, synchronizacja
 z NetBoxem, obsługa linków `ssh://` / `telnet://` i „Otwórz w…” (WinSCP, PuTTY, RDP...). Od wersji 0.11 całość jest
 napisana w Ruście (Tauri 2): na Windows to jeden mały plik `.exe`, bez instalatora i bez rozpakowywania; obok niego nie
-powstaje żaden folder. Wszystkie dane są w `Dokumenty\Vytty` (do przeniesienia lub zmiany nazwy w Ustawienia → About),
+powstaje żaden folder. Kto woli instalację, ma `Vytty-x.y.z.msi`: program trafia do `C:\Program Files\Vytty`, ma
+skrót w menu Start (znajdą go wyszukiwarka Windows, Fluent Search, PowerToys Run) i wpis w Ustawienia → Aplikacje,
+a aktualizuje się sam: pobiera nowy pakiet MSI, sprawdza podpis i instaluje go przez Instalator Windows (system pyta o
+uprawnienia administratora). Wszystkie dane są w `Dokumenty\Vytty` (do przeniesienia lub zmiany nazwy w Ustawienia → About),
 okno otwiera się w rozmiarze i stanie z zamknięcia, a dziennik zdarzeń (`logs/Vytty-events#RRRR-MM-DD.log`) opisuje
 każde logowanie, rozłączenie i błąd. Audyt wersji 0.10: [docs/AUDYT-0.10.0.md](docs/AUDYT-0.10.0.md),
 podpisywanie i CrowdStrike: [docs/PODPISYWANIE.md](docs/PODPISYWANIE.md).

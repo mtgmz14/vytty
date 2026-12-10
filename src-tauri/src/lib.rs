@@ -185,6 +185,10 @@ pub fn run() {
     if let Err(msg) = win::check_webview2() {
         fatal("Vytty", &msg);
     }
+    #[cfg(windows)]
+    if launch.install_mode() == Some(vytty_core::paths::InstallMode::Msi) {
+        win::set_app_id(vytty_core::msi::APP_ID);
+    }
     let smoke = launch.smoke_test;
     let e2e: Option<PathBuf> = if cfg!(debug_assertions) { std::env::var_os("VYTTY_E2E").map(PathBuf::from) } else { None };
 

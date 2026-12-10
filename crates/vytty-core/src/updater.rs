@@ -7,7 +7,9 @@
 //! Vytty-0.11.0.AppImage) gets the new version saved next to it, started, and
 //! the old file removed only after the new one has started; a renamed copy
 //! (Vytty.exe from the zip) is swapped in place (the running file is renamed
-//! aside, which Windows allows). "Notify only" in the settings never downloads.
+//! aside, which Windows allows). A copy installed from the MSI package (Program
+//! Files) gets the new package, which msiexec installs (msi.rs). "Notify only"
+//! in the settings never downloads.
 //!
 //! Also tidies up after updates from the Electron versions (0.10 and older):
 //! the old portable .exe, the Electron files of an updated zip folder, the
@@ -59,11 +61,28 @@ pub struct Updater {
     cancel: Mutex<Option<Arc<AtomicBool>>>,
     base_url: String,
     api_url: String,
+    /// Where an MSI package is downloaded to (the program's folder is not writable).
+    staging: PathBuf,
 }
 
-/// What `install` asks the app to do: start this file, then quit.
+/// What `install` asks the app to do: start `command`, then quit.
 pub struct Relaunch {
+    /// The program that runs next (for an MSI: once msiexec is done).
     pub exe: PathBuf,
+    /// The package msiexec installs first.
+    pub msi: Option<PathBuf>,
+}
+
+impl Relaunch {
+    /// The process to start; `pid` is this one, which the new version waits for.
+    pub fn command(&self, pid: u32) -> std::process::Command {
+        if let Some(msi) = &self.msi {
+            return crate::msi::install_command(msi, &self.exe, pid);
+        }
+        let mut c = std::process::Command::new(&self.exe);
+        c.arg(format!("--vytty-wait-pid={pid}")).current_dir(self.exe.parent().unwrap_or(Path::new(".")));
+        c
+    }
 }
 
 impl Updater {
@@ -78,6 +97,7 @@ impl Updater {
             cancel: Mutex::new(None),
             base_url: RELEASES_URL.into(),
             api_url: format!("https://api.github.com/repos/{REPO}/releases/latest"),
+            staging: crate::msi::staging_dir(),
         }
     }
 
@@ -89,12 +109,18 @@ impl Updater {
         self
     }
 
+    /// Tests: another folder for downloaded MSI packages.
+    pub fn with_staging(mut self, dir: PathBuf) -> Self {
+        self.staging = dir;
+        self
+    }
+
     pub fn mode(&self) -> Option<InstallMode> {
         self.launch.install_mode()
     }
 
     fn self_updating(&self) -> bool {
-        matches!(self.mode(), Some(InstallMode::Portable | InstallMode::Folder | InstallMode::AppImage))
+        matches!(self.mode(), Some(InstallMode::Portable | InstallMode::Folder | InstallMode::AppImage | InstallMode::Msi))
     }
 
     pub fn info(&self) -> Value {
@@ -110,11 +136,13 @@ impl Updater {
         }
     }
 
-    /// The release asset this copy updates from: on Windows always the single
-    /// .exe (also for a Vytty.exe unpacked from an old zip), on Linux the AppImage.
+    /// The release asset this copy updates from: on Windows the single .exe
+    /// (also for a Vytty.exe unpacked from an old zip) or, when installed from
+    /// it, the MSI package; on Linux the AppImage.
     fn asset_kind(&self) -> Option<&'static str> {
         match self.mode()? {
             InstallMode::Portable | InstallMode::Folder => Some("portable"),
+            InstallMode::Msi => Some("msi"),
             InstallMode::AppImage => Some("appimage"),
             InstallMode::Winget => None,
         }
@@ -131,7 +159,7 @@ impl Updater {
         let tag = percent_encoding::percent_decode_str(&tag).decode_utf8_lossy().to_string();
         let ver = tag.trim_start_matches(['v', 'V']).to_string();
         let asset = |name: String| json!({ "name": name, "browser_download_url": format!("{}/download/{tag}/{name}", self.base_url), "size": 0 });
-        let mut assets: Vec<Value> = ["portable", "appimage"].iter().filter_map(|m| v::asset_name_for(m, &ver)).map(asset).collect();
+        let mut assets: Vec<Value> = ["portable", "msi", "appimage"].iter().filter_map(|m| v::asset_name_for(m, &ver)).map(asset).collect();
         assets.push(asset(v::SUMS_NAME.into()));
         assets.push(asset(v::SIG_NAME.into()));
         Ok(json!({ "tag_name": tag, "html_url": format!("{}/tag/{tag}", self.base_url), "body": "", "assets": assets }))
@@ -203,7 +231,12 @@ impl Updater {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.cancel.lock().unwrap() = Some(cancel.clone());
         let target = self.launch.user_file();
-        let dir = target.parent().map(Path::to_path_buf).ok_or_else(|| anyhow!("No folder for {}", target.display()))?;
+        let dir = if mode == InstallMode::Msi {
+            std::fs::create_dir_all(&self.staging).map_err(|e| no_access(&self.staging, e))?;
+            self.staging.clone()
+        } else {
+            target.parent().map(Path::to_path_buf).ok_or_else(|| anyhow!("No folder for {}", target.display()))?
+        };
         let part = dir.join(format!("{name}.download"));
         let result = async {
             // 1. The signed checksum list decides what we accept.
@@ -243,10 +276,11 @@ impl Updater {
                 std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755))?;
             }
             // A versioned name gets the new version's name next to it; a renamed
-            // copy ("Vytty.exe", used by shortcuts) keeps its name.
+            // copy ("Vytty.exe", used by shortcuts) keeps its name; a package
+            // waits in the staging folder for msiexec.
             let file_name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let side_by_side = v::is_old_build_name(&file_name);
-            let dest = if side_by_side { dir.join(&name) } else { PathBuf::from(format!("{}.new", target.display())) };
+            let side_by_side = mode != InstallMode::Msi && v::is_old_build_name(&file_name);
+            let dest = if side_by_side || mode == InstallMode::Msi { dir.join(&name) } else { PathBuf::from(format!("{}.new", target.display())) };
             let _ = std::fs::remove_file(&dest);
             crate::util::rename_retry(&part, &dest)?;
             *self.prepared.lock().unwrap() = Some(Prepared { file: dest, target: target.clone(), side_by_side, version: latest.version.clone(), mode });
@@ -270,9 +304,13 @@ impl Updater {
     /// Arranges the switch to the new version; the caller starts `exe` and quits.
     pub fn install(&self) -> Result<Relaunch> {
         let p = self.prepared.lock().unwrap().clone().ok_or_else(|| anyhow!("Nothing prepared"))?;
+        if p.mode == InstallMode::Msi {
+            self.write_state(json!({ "mode": p.mode.as_str(), "package": p.file, "version": p.version }));
+            return Ok(Relaunch { exe: p.target, msi: Some(p.file) });
+        }
         if p.side_by_side {
             self.write_state(json!({ "mode": p.mode.as_str(), "from": p.target, "to": p.file, "version": p.version }));
-            return Ok(Relaunch { exe: p.file });
+            return Ok(Relaunch { exe: p.file, msi: None });
         }
         let old = PathBuf::from(format!("{}{OLD}", p.target.display()));
         let _ = std::fs::remove_file(&old);
@@ -285,7 +323,7 @@ impl Updater {
             let _ = std::fs::write(dir.join(CLEANUP_MARK), &p.version);
         }
         self.write_state(json!({ "mode": p.mode.as_str(), "from": old, "to": p.target, "version": p.version }));
-        Ok(Relaunch { exe: p.target })
+        Ok(Relaunch { exe: p.target, msi: None })
     }
 
     /// A few seconds after a successful start: removes what the previous
@@ -338,6 +376,11 @@ impl Updater {
             let _ = std::fs::remove_file(&mark);
         } else if dir.join(STAGING).is_dir() && self.cancel.lock().unwrap().is_none() {
             let _ = std::fs::remove_dir_all(dir.join(STAGING));
+        }
+        // The package msiexec installed (or that was not installed: it is
+        // downloaded again next time).
+        if mode == InstallMode::Msi && self.staging.is_dir() && self.cancel.lock().unwrap().is_none() && std::fs::remove_dir_all(&self.staging).is_ok() {
+            removed.push(self.staging.clone());
         }
         // The Electron portable launcher unpacked each version once to
         // %LOCALAPPDATA%\Vytty\app\<version> (about 275 MB each).

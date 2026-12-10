@@ -21,7 +21,9 @@ plik „wygląda podobnie” do złośliwego oprogramowania. Vytty do 0.9.1 zbie
 
 Na służbowym komputerze ustaw w *Ustawienia → About* aktualizacje na **„Only tell me”**. Wtedy Vytty niczego nie
 pobiera, a nowe wersje ściągasz przeglądarką. Od 0.15 wydanie na Windows to sam plik `Vytty-x.y.z-portable.exe`
-(bez paczki `.zip`).
+(bez paczki `.zip`), a od 0.17 także instalator `Vytty-x.y.z.msi` (Program Files, menu Start). Kopia z MSI aktualizuje
+się standardową drogą: pobrany i sprawdzony (SHA-256 + Ed25519) pakiet instaluje `msiexec` po zgodzie administratora.
+Pakiet MSI dział IT może też rozdać sam (Intune, GPO): `msiexec /i Vytty-x.y.z.msi /qn`.
 
 **Najważniejsze: żadna sztuczka w kodzie nie zastąpi podpisu cyfrowego.** Niepodpisany plik, który zmienia się
 z każdym wydaniem, zawsze będzie oceniany „od zera”. Podpis daje modelowi silny sygnał zaufania. Pozwala też

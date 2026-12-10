@@ -61,10 +61,13 @@ test('expectedHash enforces signature, listing and version', () => {
 });
 
 test('asset selection per install mode', () => {
-  const assets = ['Vytty-1.2.3-portable.exe', 'Vytty-1.2.3-win-x64.zip', 'Vytty-1.2.3.AppImage', 'SHA256SUMS.txt'].map((name) => ({ name }));
+  const assets = ['Vytty-1.2.3-portable.exe', 'Vytty-1.2.3-win-x64.zip', 'Vytty-1.2.3.msi', 'Vytty-1.2.3.AppImage', 'SHA256SUMS.txt'].map((name) => ({ name }));
   assert.strictEqual(V.pickAsset(assets, 'portable').name, 'Vytty-1.2.3-portable.exe');
   assert.strictEqual(V.pickAsset(assets, 'folder').name, 'Vytty-1.2.3-win-x64.zip');
   assert.strictEqual(V.pickAsset(assets, 'appimage').name, 'Vytty-1.2.3.AppImage');
+  assert.strictEqual(V.pickAsset(assets, 'msi').name, 'Vytty-1.2.3.msi');
+  assert.strictEqual(V.assetNameFor('msi', 'v1.2.3'), 'Vytty-1.2.3.msi');
+  assert.ok(!V.OLD_BUILD.test('Vytty-1.2.3.msi'));
   assert.strictEqual(V.pickAsset(assets, 'winget'), null);
   assert.strictEqual(V.assetNameFor('folder', 'v1.2.3'), 'Vytty-1.2.3-win-x64.zip');
   assert.ok(V.OLD_BUILD.test('Vytty-0.9.1-portable.exe'));

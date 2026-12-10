@@ -6556,7 +6556,7 @@ dependencies = [
 
 [[package]]
 name = "vytty"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6577,7 +6577,7 @@ dependencies = [
 
 [[package]]
 name = "vytty-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",

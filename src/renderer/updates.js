@@ -39,7 +39,7 @@
         el('p', { text: `Vytty ${info.version} is available. You have ${info.current}.` }),
         notes ? el('div.pre.muted', { style: { maxHeight: '220px', overflow: 'auto', fontSize: '12px', marginBottom: '12px' }, text: notes }) : null,
         info.canInstall
-          ? el('p.muted', { style: { fontSize: '12px' }, text: `The update${info.asset.size ? ` (${fmtSize(info.asset.size)})` : ''} is downloaded and checked against the release's signed checksums, then Vytty restarts. Sessions, settings, the vault and logs are kept.` })
+          ? el('p.muted', { style: { fontSize: '12px' }, text: `The update${info.asset.size ? ` (${fmtSize(info.asset.size)})` : ''} is downloaded and checked against the release's signed checksums, then ${info.mode === 'msi' ? 'Windows asks for permission to install it and Vytty restarts' : 'Vytty restarts'}. Sessions, settings, the vault and logs are kept.` })
           : el('div.notice', { text: info.reason || 'Download the new version from GitHub.' }),
       ],
       buttons: [
@@ -84,7 +84,7 @@
     try {
       await vytty.update.download();
       finished = true;
-      label.textContent = 'Restarting…';
+      label.textContent = info.mode === 'msi' ? 'Starting the installer…' : 'Restarting…';
       await vytty.update.install();
       vytty.win.forceClose();
     } catch (e) {

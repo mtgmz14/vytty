@@ -1,7 +1,7 @@
 {
   "name": "vytty",
   "productName": "Vytty",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Portable SSH / Telnet / Serial terminal and local shells with a session manager, split view, SFTP, encrypted password vault, daily logs, syntax highlighting and imports from MobaXterm, PuTTY, SecureCRT, mRemoteNG and Tabby. Rust (Tauri) backend.",
   "author": "Vytty contributors",
   "license": "MIT",
@@ -32,6 +32,7 @@
     "test:rust": "cargo test --workspace",
     "test:e2e": "node scripts/build-ui.js && cargo build -p vytty && node test/e2e/run.js",
     "dist:win": "node scripts/build-ui.js && cargo build --release -p vytty && node scripts/package-win.js",
+    "dist:msi": "npm run dist:win && tauri bundle --bundles msi --config src-tauri/tauri.msi.conf.json",
     "dist:linux": "tauri build --bundles appimage",
     "checksums": "node scripts/checksums.js dist",
     "release:sign": "node scripts/sign-release.js",

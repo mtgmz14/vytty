@@ -105,6 +105,7 @@ function expectedHash({ sumsText, signature, keys, assetName, version }) {
 const ASSET_PATTERNS = {
   portable: /^Vytty-[\d.]+(?:-[\w.]+)?-portable\.exe$/i,
   folder: /^Vytty-[\d.]+(?:-[\w.]+)?-win-x64\.zip$/i,
+  msi: /^Vytty-[\d.]+(?:-[\w.]+)?\.msi$/i,
   appimage: /^Vytty-[\d.]+(?:-[\w.]+)?\.AppImage$/i,
 };
 
@@ -112,6 +113,7 @@ function assetNameFor(mode, version) {
   const v = String(version).replace(/^v/i, '');
   if (mode === 'portable') return `Vytty-${v}-portable.exe`;
   if (mode === 'folder') return `Vytty-${v}-win-x64.zip`;
+  if (mode === 'msi') return `Vytty-${v}.msi`;
   if (mode === 'appimage') return `Vytty-${v}.AppImage`;
   return null;
 }

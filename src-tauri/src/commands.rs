@@ -321,11 +321,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             let r = st.updater.install()?;
             st.mgr.close_all();
             st.logger.flush();
-            std::process::Command::new(&r.exe)
-                .arg(format!("--vytty-wait-pid={}", std::process::id()))
-                .current_dir(r.exe.parent().unwrap_or(Path::new(".")))
-                .spawn()
-                .map_err(|e| anyhow!("Could not start {}: {e}", r.exe.display()))?;
+            r.command(std::process::id()).spawn().map_err(|e| anyhow!("Could not start {}: {e}", if r.msi.is_some() { "the installer".into() } else { r.exe.display().to_string() }))?;
             st.allow_close.store(true, Ordering::SeqCst);
             let h = app.clone();
             tauri::async_runtime::spawn(async move {
