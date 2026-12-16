@@ -189,15 +189,8 @@
   });
 
   // ------------------------------------------------------- shortcuts
-  function combo(e) {
-    let key = e.key;
-    if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3);
-    else if (/^Digit\d$/.test(e.code)) key = e.code.slice(5);
-    else if (e.code === 'Equal' || e.code === 'NumpadAdd') key = '=';
-    else if (e.code === 'Minus' || e.code === 'NumpadSubtract') key = '-';
-    else if (e.code === 'Comma') key = ',';
-    return `${e.ctrlKey || e.metaKey ? 'Ctrl+' : ''}${e.shiftKey ? 'Shift+' : ''}${e.altKey ? 'Alt+' : ''}${key}`;
-  }
+  // The keys are in keys.js and Settings -> Keyboard; these are the actions.
+  const combo = VyttyKeys.combo;
 
   function cycleTab(dir) {
     if (!App.tabs.length) return;
@@ -205,40 +198,57 @@
     App.tabs[(i + dir + App.tabs.length) % App.tabs.length].activate();
   }
 
-  const SHORTCUTS = {
-    'Ctrl+Shift+N': () => App.emit('new-session'),
-    'Ctrl+Shift+K': () => { $('#qc-input').focus(); $('#qc-input').select(); },
-    'Ctrl+Shift+E': () => App.emit('focus-session-search'),
-    'Ctrl+Shift+T': (t) => t && App.openSession(t.source),
-    'Ctrl+Shift+W': (t) => t && t.close(),
-    'Ctrl+Tab': () => cycleTab(1),
-    'Ctrl+Shift+Tab': () => cycleTab(-1),
-    'Ctrl+PageDown': () => cycleTab(1),
-    'Ctrl+PageUp': () => cycleTab(-1),
-    'Ctrl+Shift+F': () => App.emit('find'),
-    'Ctrl+Shift+M': () => App.toggleMultiExec(),
-    'Ctrl+Shift+R': (t) => t && t.connect(),
-    'Ctrl+Shift+C': (t) => t && t.copy(),
-    'Ctrl+Insert': (t) => t && t.copy(),
-    'Ctrl+Shift+V': (t) => t && t.paste(),
-    'Shift+Insert': (t) => t && t.paste(),
-    'Ctrl+Shift+L': (t) => t && t.term.clear(),
-    'Ctrl+Shift+B': () => App.toggleSidebar(),
-    'Ctrl+=': () => App.zoom(1),
-    'Ctrl+Shift+=': () => App.zoom(1),
-    'Ctrl+-': () => App.zoom(-1),
-    'Ctrl+0': () => App.zoom(0),
-    'Ctrl+,': () => App.emit('open-settings'),
-    F11: () => vytty.win.fullscreen(),
+  // A handler returning false leaves the key to the terminal.
+  const ACTIONS = {
+    newSession: () => App.emit('new-session'),
+    quickConnect: () => { $('#qc-input').focus(); $('#qc-input').select(); },
+    searchSessions: () => App.emit('focus-session-search'),
+    duplicateTab: (t) => t && App.openSession(t.source),
+    closeTab: (t) => t && t.close(),
+    nextTab: () => cycleTab(1),
+    prevTab: () => cycleTab(-1),
+    // Ctrl+C (or another Ctrl+letter): copy the selection and clear it, so the
+    // next press interrupts; with nothing selected the terminal gets ^C.
+    copy: (t, key) => {
+      const ctrlLetter = VyttyKeys.isControlChar(key);
+      if (!t || (ctrlLetter && !t.term.hasSelection())) return false;
+      t.copy();
+      if (ctrlLetter) t.term.clearSelection();
+      return undefined;
+    },
+    paste: (t) => (t ? t.paste() : false),
+    find: () => App.emit('find'),
+    multiExec: () => App.toggleMultiExec(),
+    reconnect: (t) => t && t.connect(),
+    clear: (t) => t && t.term.clear(),
+    sidebar: () => App.toggleSidebar(),
+    zoomIn: () => App.zoom(1),
+    zoomOut: () => App.zoom(-1),
+    zoomReset: () => App.zoom(0),
+    settings: () => App.emit('open-settings'),
+    fullscreen: () => vytty.win.fullscreen(),
   };
-  for (let i = 1; i <= 9; i++) SHORTCUTS[`Alt+${i}`] = () => { const t = i === 9 ? App.tabs[App.tabs.length - 1] : App.tabs[i - 1]; if (t) t.activate(); };
+  const goTab = (i) => { const t = i === 9 ? App.tabs[App.tabs.length - 1] : App.tabs[i - 1]; if (t) t.activate(); };
+
+  // Rebuilt when the keys change (Settings sets a new keys object).
+  let keys = null;
+  const keymap = () => {
+    const s = App.settings;
+    if (!keys || keys.own !== s.keys || keys.smart !== s.smartCopyPaste) keys = { own: s.keys, smart: s.smartCopyPaste, map: VyttyKeys.keymap(s) };
+    return keys.map;
+  };
+  // The first key of an action, for menus ('' when it has none).
+  App.keyFor = (id) => VyttyKeys.keysOf(keymap(), id)[0] || '';
+  App.keyHint = (text, id) => { const k = App.keyFor(id); return k ? `${text} (${k})` : text; };
 
   App.handleShortcut = (e, tab) => {
     if (UI.hasModal()) return false;
-    const fn = SHORTCUTS[combo(e)];
+    const key = combo(e);
+    const alt = /^Alt\+([1-9])$/.exec(key);
+    const fn = alt ? () => goTab(Number(alt[1])) : ACTIONS[keymap().get(key)];
     if (!fn) return false;
+    if (fn(tab || App.active, key) === false) return false;
     e.preventDefault();
-    fn(tab || App.active);
     return true;
   };
 

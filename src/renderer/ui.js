@@ -44,6 +44,7 @@
     logs: P('M4 4h16v16H4zM8 8h8M8 12h8M8 16h5'),
     more: '<circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/>',
     info: '<circle cx="12" cy="12" r="9"/>' + P('M12 8h.01M11 12h1v5h1'),
+    keyboard: P('M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM7 10h.01M11 10h.01M15 10h.01M7 14h.01M17 14h.01M10 14h4'),
   };
 
   const icon = (name, size = 16) => {

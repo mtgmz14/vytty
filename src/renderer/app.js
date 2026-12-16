@@ -141,10 +141,14 @@
     $('#titlebar .brand-mark').innerHTML = BRAND_SVG;
     // Show / hide the side panel (Sessions, SFTP, Snippets, Sync).
     const sideBtn = el('button.icon-btn#btn-sidebar', { on: { click: () => App.toggleSidebar() } }, icon('sidebar'));
-    const paintSide = () => { sideBtn.title = `${App.settings.sidebarVisible ? 'Hide' : 'Show'} the side panel (Ctrl+Shift+B)`; };
+    // Titles name the current keys (Settings -> Keyboard).
+    const paintSide = () => {
+      sideBtn.title = App.keyHint(`${App.settings.sidebarVisible ? 'Hide' : 'Show'} the side panel`, 'sidebar');
+      $('#btn-multiexec').title = App.keyHint('Multi-exec: type into many tabs at once', 'multiExec');
+      $('#btn-settings').title = App.keyHint('Settings', 'settings');
+      $('#qc-input').placeholder = `${App.keyHint('Quick connect', 'quickConnect')}: user@host`;
+    };
     $('#titlebar .brand').after(sideBtn);
-    App.on('layout', paintSide);
-    App.on('settings', paintSide);
     const tb = $('#toolbar');
     const btn = (name, title, onClick, id) => el('button.icon-btn', { title, id, on: { click: onClick } }, icon(name));
     tb.append(
@@ -152,14 +156,17 @@
         const r = e.currentTarget.getBoundingClientRect();
         contextMenu(r.left, r.bottom + 4, localShellMenu());
       }),
-      btn('broadcast', 'Multi-exec: type into many tabs at once (Ctrl+Shift+M)', () => App.toggleMultiExec(), 'btn-multiexec'),
+      btn('broadcast', '', () => App.toggleMultiExec(), 'btn-multiexec'),
       btn('logs', 'Open log folder', () => vytty.logs.open()),
       btn('palette', 'Theme', (e) => {
         const r = e.currentTarget.getBoundingClientRect();
         contextMenu(r.left - 120, r.bottom + 4, App.themeMenuItems());
       }),
-      btn('settings', 'Settings (Ctrl+,)', () => App.emit('open-settings')),
+      btn('settings', '', () => App.emit('open-settings'), 'btn-settings'),
     );
+    App.on('layout', paintSide);
+    App.on('settings', paintSide);
+    paintSide();
     App.on('multiexec', () => $('#btn-multiexec').classList.toggle('warn-on', App.multiExec));
 
     const wc = $('#win-controls');
@@ -241,9 +248,12 @@
   function renderWelcome() {
     const w = $('#welcome');
     const item = (label, sub, fn, extra) => el('button.welcome-item', { type: 'button', on: { click: fn } }, extra || null, el('span.name', { text: label }), sub ? (sub instanceof Node ? sub : el('span.sub', { text: sub })) : null);
-    const kbd = (k) => el('kbd', { text: k });
+    const kbd = (k) => (k ? el('kbd', { text: k }) : null);
     const recent = [...App.tree.sessions].filter((s) => s.lastUsed).sort((a, b) => b.lastUsed - a.lastUsed).slice(0, 8);
-    const K = (keys, label) => el('div', el('span', { text: label }), kbd(keys));
+    const K = (id, label) => {
+      const k = id.includes('+') ? id : App.keyFor(id);
+      return k ? el('div', el('span', { text: label }), kbd(k)) : null;
+    };
     const shellMenu = (e) => {
       const r = e.currentTarget.getBoundingClientRect();
       contextMenu(r.left, r.bottom + 2, localShellMenu());
@@ -254,8 +264,8 @@
       el('div.welcome-section',
         el('h3', { text: 'Start' }),
         el('div.welcome-list',
-          item('New session…', kbd('Ctrl+Shift+N'), () => App.emit('new-session')),
-          item('Quick connect', kbd('Ctrl+Shift+K'), () => $('#qc-input').focus()),
+          item('New session…', kbd(App.keyFor('newSession')), () => App.emit('new-session')),
+          item('Quick connect', kbd(App.keyFor('quickConnect')), () => $('#qc-input').focus()),
           item('Local shell', App.info.platform === 'win32' ? 'PowerShell, CMD, WSL…' : 'bash, zsh…', shellMenu),
           item('Import sessions…', 'MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby, SSH config, CSV', () => App.emit('open-settings', 'Import / export')),
           item('Session logs', 'Open the log folder', () => vytty.logs.open()))),
@@ -266,13 +276,14 @@
       el('div.welcome-section',
         el('h3', { text: 'Keyboard' }),
         el('div.kbd-grid',
-          K('Ctrl+Shift+T', 'Duplicate tab'), K('Ctrl+Shift+W', 'Close tab'), K('Ctrl+Tab', 'Next tab'),
-          K('Alt+1…9', 'Go to tab'), K('Ctrl+Shift+F', 'Find in terminal'), K('Ctrl+Shift+M', 'Multi-exec'),
-          K('Ctrl+Shift+R', 'Reconnect'), K('Ctrl+Shift+C', 'Copy'), K('Ctrl+Shift+V', 'Paste'),
-          K('Ctrl+Shift+B', 'Show / hide the side panel'), K('Ctrl+Shift+L', 'Clear scrollback'), K('F11', 'Full screen')))));
+          K('duplicateTab', 'Duplicate tab'), K('closeTab', 'Close tab'), K('nextTab', 'Next tab'),
+          K('Alt+1…9', 'Go to tab'), K('find', 'Find in terminal'), K('multiExec', 'Multi-exec'),
+          K('reconnect', 'Reconnect'), K('copy', 'Copy'), K('paste', 'Paste'),
+          K('sidebar', 'Show / hide the side panel'), K('clear', 'Clear scrollback'), K('fullscreen', 'Full screen')))));
   }
   App.renderWelcome = renderWelcome;
   App.on('tree', () => { if (!App.tabs.length) renderWelcome(); });
+  App.on('settings', () => { if (!App.tabs.length) renderWelcome(); }); // the keys
   App.on('tab-changed', () => { $('#welcome').classList.toggle('hidden', App.tabs.length > 0); });
 
   // ------------------------------------------------------ sidebar resize

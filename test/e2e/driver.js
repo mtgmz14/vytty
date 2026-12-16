@@ -170,6 +170,91 @@
     checkAlignment('ssh tab + status bar');
     await shot('03-ssh');
 
+    step = 'copy and paste: Ctrl+C / Ctrl+V, right click, Enter at the end, own keys';
+    {
+      const t = App.active;
+      const sent = [];
+      const send = t.send;
+      t.send = function spy(d) { sent.push(d); return send.call(this, d); };
+      const saved = ['copyOnSelect', 'smartCopyPaste', 'rightClick', 'confirmPasteEnter', 'keys'].map((k) => [k, App.settings[k]]);
+      App.settings.copyOnSelect = false; // only the action under test copies
+      const key = (k, mods) => new KeyboardEvent('keydown', { key: k, code: `Key${k}`, bubbles: true, cancelable: true, ...mods });
+      const clip = (text, what) => until(async () => (await vytty.clipboard.read()) === text, what, 3000);
+      // Lines of known text to select (the echo server's "\r" overwrites the prompt line).
+      const show = async (text) => { t.receive(`\r\n${text}\r\n`); await until(() => termHas(text), `"${text}" on screen`); };
+      const pick = (text) => {
+        const b = t.term.buffer.active;
+        for (let i = 0; i < b.length; i++) {
+          const col = b.getLine(i).translateToString().indexOf(text);
+          if (col >= 0) { t.term.select(col, i, text.length); return; }
+        }
+        throw new Error(`"${text}" is not on screen`);
+      };
+      const question = (title) => until(() => [...document.querySelectorAll('.modal h2')].some((h) => h.textContent === title), `"${title}"`);
+      const answer = (label) => [...document.querySelectorAll('.modal-footer button')].find((b) => b.textContent === label).click();
+
+      await vytty.clipboard.write('e2e-before');
+      pick('GigabitEthernet1/0/1');
+      ok(!App.handleShortcut(key('C', { ctrlKey: true }), t) && !App.handleShortcut(key('V', { ctrlKey: true }), t), 'Ctrl+C / Ctrl+V go to the terminal by default');
+      App.settings.smartCopyPaste = true;
+      ok(App.handleShortcut(key('C', { ctrlKey: true }), t), 'Ctrl+C copies the selection');
+      await clip('GigabitEthernet1/0/1', 'Ctrl+C copying');
+      ok(!t.term.hasSelection(), 'Ctrl+C clears the selection');
+      ok(!App.handleShortcut(key('C', { ctrlKey: true }), t), 'Ctrl+C without a selection interrupts (^C)');
+      await vytty.clipboard.write('echo smart-paste');
+      ok(App.handleShortcut(key('V', { ctrlKey: true }), t), 'Ctrl+V pastes');
+      await until(() => sent.join('').includes('echo smart-paste'), 'Ctrl+V pasting', 3000);
+
+      App.settings.rightClick = 'smart';
+      const right = () => t.wrap.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }));
+      await show('e2e-right-click');
+      pick('e2e-right-click');
+      right();
+      await clip('e2e-right-click', 'right click copying');
+      ok(!t.term.hasSelection(), 'right click clears the selection');
+      sent.length = 0;
+      right();
+      await until(() => sent.join('').includes('e2e-right-click'), 'right click pasting', 3000);
+      App.settings.rightClick = 'smart-menu';
+      right();
+      await until(() => document.querySelector('.menu'), 'the menu');
+      ok(/Ctrl\+Shift\+C/.test(document.querySelector('.menu').textContent), 'the menu names the copy key');
+      UI.closeMenu();
+
+      App.settings.confirmPasteEnter = true;
+      sent.length = 0;
+      let pasting = t.paste('show clock\n');
+      await question('Paste and run?');
+      await wait(300);
+      checkAlignment('paste question');
+      await shot('09-paste-enter');
+      answer('Paste without Enter');
+      await pasting;
+      eq(sent.join(''), 'show clock', 'pasted without Enter');
+      sent.length = 0;
+      pasting = t.paste('show clock\n');
+      await question('Paste and run?');
+      answer('Paste');
+      await pasting;
+      eq(sent.join(''), 'show clock\r', 'pasted with Enter');
+      sent.length = 0;
+      await t.paste('show clock');
+      eq(sent.join(''), 'show clock', 'no question without Enter');
+
+      App.settings.keys = { copy: ['Ctrl+Shift+Y'] };
+      await vytty.clipboard.write('e2e-before');
+      await show('e2e-own-key');
+      pick('e2e-own-key');
+      ok(!App.handleShortcut(key('C', { ctrlKey: true, shiftKey: true }), t), 'the old copy key is free');
+      ok(App.handleShortcut(key('Y', { ctrlKey: true, shiftKey: true }), t), 'the new copy key');
+      await clip('e2e-own-key', 'copying with the new key');
+      eq(App.keyFor('copy'), 'Ctrl+Shift+Y', 'menus show the new key');
+
+      for (const [k, v] of saved) App.settings[k] = v;
+      delete t.send;
+      t.term.clearSelection();
+    }
+
     step = 'folder sync';
     App.emit('show-panel', 'sync');
     await wait(150);
@@ -480,7 +565,7 @@
     }
 
     step = 'settings';
-    for (const section of ['Appearance', 'Integrations', 'Import / export', 'About']) {
+    for (const section of ['Appearance', 'Mouse & clipboard', 'Keyboard', 'Integrations', 'Import / export', 'About']) {
       const m = document.querySelector('.modal');
       if (m) m._close(null);
       App.emit('open-settings', section);
@@ -506,6 +591,23 @@
     checkAlignment('data folder dialog');
     await shot('06-data-folder');
     dlg._close(null);
+    document.querySelector('.modal')._close(null);
+
+    step = 'settings: own keys';
+    App.emit('open-settings', 'Keyboard');
+    await until(() => document.querySelector('.key-row'), 'the keyboard settings');
+    const keyRow = (label) => [...document.querySelectorAll('.key-row')].find((r) => r.querySelector('.key-name').textContent === label);
+    keyRow('Reconnect').querySelector('.key-add').click();
+    await until(() => keyRow('Reconnect').querySelector('.key-add.recording'), 'recording a key');
+    keyRow('Reconnect').querySelector('.key-add').dispatchEvent(new KeyboardEvent('keydown', { key: 'F', code: 'KeyF', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    eq(App.settings.keys, { find: [], reconnect: ['Ctrl+Shift+R', 'Ctrl+Shift+F'] }, 'the key moved from Find to Reconnect');
+    await until(() => keyRow('Find').querySelectorAll('kbd').length === 0 && keyRow('Reconnect').querySelectorAll('kbd').length === 2, 'the rows repainted');
+    eq(App.keyFor('find'), '', 'Find has no key now');
+    await wait(300);
+    checkAlignment('keyboard settings');
+    await shot('06-settings-keyboard-own');
+    [...document.querySelectorAll('.settings-content button')].find((b) => b.textContent === 'Restore all defaults').click();
+    eq(App.settings.keys, {}, 'defaults restored');
     document.querySelector('.modal')._close(null);
 
     step = 'icon alignment';
