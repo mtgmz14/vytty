@@ -133,9 +133,14 @@
 
       this.wrap.addEventListener('contextmenu', (e) => {
         e.preventDefault();
+        // smart: copy the selection (and clear it), otherwise paste;
+        // smart-menu: copy the selection, otherwise show the menu.
         const mode = App.settings.rightClick;
-        if (e.shiftKey || mode === 'menu') this.menu(e.clientX, e.clientY);
-        else if (mode === 'paste') this.paste();
+        const smart = mode === 'smart' || mode === 'smart-menu';
+        const sel = this.term.hasSelection();
+        if (e.shiftKey || mode === 'menu' || (mode === 'smart-menu' && !sel)) this.menu(e.clientX, e.clientY);
+        else if (smart && sel) { this.copy(); this.term.clearSelection(); }
+        else if (mode === 'paste' || mode === 'smart') this.paste();
       });
       this.wrap.addEventListener('mousedown', (e) => {
         if (e.button === 1 && App.settings.middleClick === 'paste') { e.preventDefault(); this.paste(); }
@@ -185,7 +190,7 @@
       this.dotEl,
       this.titleEl,
       el('span.bcast', { title: 'Receives multi-exec input' }, icon('broadcast', 12)),
-      el('button.close', { title: 'Close (Ctrl+Shift+W)', on: { click: (e) => { e.stopPropagation(); this.close(); }, mousedown: (e) => e.stopPropagation() } }, icon('x', 12)));
+      el('button.close', { title: App.keyHint('Close', 'closeTab'), on: { click: (e) => { e.stopPropagation(); this.close(); }, mousedown: (e) => e.stopPropagation() } }, icon('x', 12)));
       this.tabEl.classList.toggle('bcast-on', this.broadcast);
       $('#tabs').append(this.tabEl);
     }
@@ -241,7 +246,8 @@
       this.connId = null;
       this.setState('closed', reason);
       if (this.disposed) return;
-      const hint = App.settings.reconnectKey ? 'Press R to reconnect' : 'Use Ctrl+Shift+R to reconnect';
+      const key = App.keyFor('reconnect');
+      const hint = App.settings.reconnectKey ? 'Press R to reconnect' : key ? `Use ${key} to reconnect` : '';
       this.term.write(`\r\n\x1b[0m\x1b[1;31m■ ${reason}\x1b[0m  \x1b[2m${hint}\x1b[0m\r\n`);
     }
 
@@ -269,18 +275,27 @@
     }
 
     async paste(textArg) {
-      const text = textArg ?? await vytty.clipboard.read();
+      let text = textArg ?? await vytty.clipboard.read();
       if (!text) return;
-      const lines = text.replace(/\r?\n$/, '').split(/\r?\n/);
-      if (App.settings.confirmMultilinePaste && lines.length > 1) {
+      const lines = text.replace(/\r?\n$|\r$/, '').split(/\r?\n|\r/);
+      // A line break at the end is Enter: the (last) command runs at once.
+      const enter = /[\r\n]$/.test(text);
+      const many = App.settings.confirmMultilinePaste && lines.length > 1;
+      if (many || (App.settings.confirmPasteEnter && enter)) {
         const preview = lines.slice(0, 12).join('\n') + (lines.length > 12 ? `\n… (${lines.length - 12} more lines)` : '');
+        const where = `"${this.title}"${App.multiExec && this.broadcast ? ' and every other multi-exec tab' : ''}`;
         const ok = await modal({
-          title: `Paste ${lines.length} lines?`,
+          title: lines.length > 1 ? `Paste ${lines.length} lines?` : 'Paste and run?',
           width: 560,
-          body: [el('p.muted', { text: `This will send ${lines.length} lines to "${this.title}"${App.multiExec && this.broadcast ? ' and every other multi-exec tab' : ''}.` }), el('pre.hl-preview', { text: preview })],
-          buttons: [{ label: 'Cancel', value: false }, { label: 'Paste', value: true, primary: true }],
+          body: [el('p.muted', { text: lines.length > 1 ? `This will send ${lines.length} lines to ${where}.` : `This will send the line to ${where} and press Enter.` }), el('pre.hl-preview', { text: preview })],
+          buttons: [
+            { label: 'Cancel', value: false },
+            enter ? { label: 'Paste without Enter', value: 'trim' } : null,
+            { label: 'Paste', value: true, primary: true },
+          ].filter(Boolean),
         });
         if (!ok) { this.focus(); return; }
+        if (ok === 'trim') text = text.replace(/[\r\n]+$/, '');
       }
       this.term.paste(text);
       this.focus();
@@ -346,13 +361,13 @@
       const saved = this.source.id && App.session(this.source.id);
       const sel = this.term.hasSelection();
       contextMenu(x, y, [
-        !fromTab ? { label: 'Copy', icon: 'copy', shortcut: 'Ctrl+Shift+C', disabled: !sel, action: () => this.copy() } : null,
-        !fromTab ? { label: 'Paste', shortcut: 'Ctrl+Shift+V', action: () => this.paste() } : null,
+        !fromTab ? { label: 'Copy', icon: 'copy', shortcut: App.keyFor('copy'), disabled: !sel, action: () => this.copy() } : null,
+        !fromTab ? { label: 'Paste', shortcut: App.keyFor('paste'), action: () => this.paste() } : null,
         !fromTab ? { label: 'Select all', action: () => this.term.selectAll() } : null,
-        !fromTab ? { label: 'Find…', icon: 'search', shortcut: 'Ctrl+Shift+F', action: () => App.emit('find') } : null,
+        !fromTab ? { label: 'Find…', icon: 'search', shortcut: App.keyFor('find'), action: () => App.emit('find') } : null,
         !fromTab ? '-' : null,
-        { label: this.state === 'closed' ? 'Reconnect' : 'Reconnect (restart)', icon: 'refresh', shortcut: 'Ctrl+Shift+R', action: () => this.connect() },
-        { label: 'Duplicate tab', icon: 'copy', shortcut: 'Ctrl+Shift+T', action: () => App.openSession(this.source) },
+        { label: this.state === 'closed' ? 'Reconnect' : 'Reconnect (restart)', icon: 'refresh', shortcut: App.keyFor('reconnect'), action: () => this.connect() },
+        { label: 'Duplicate tab', icon: 'copy', shortcut: App.keyFor('duplicateTab'), action: () => App.openSession(this.source) },
         ...(fromTab ? App.Split.menuItems(this) : []),
         { label: 'Rename tab', icon: 'edit', action: () => this.rename() },
         saved ? { label: 'Edit session…', icon: 'settings', action: () => App.emit('edit-session', saved) } : { label: 'Save as session…', icon: 'plus', action: () => App.Sessions.saveAsSession(this.source, this) },
@@ -360,10 +375,10 @@
         '-',
         { label: 'Highlighting', icon: 'code', submenu: Object.entries(VyttyHighlight.PROFILES).map(([k, n]) => ({ label: n, checked: this.hlProfile === k, action: () => this.setHighlight(k) })) },
         { label: 'Receive multi-exec input', icon: 'broadcast', checked: this.broadcast, action: () => this.toggleBroadcast() },
-        { label: 'Clear scrollback', shortcut: 'Ctrl+Shift+L', action: () => this.term.clear() },
+        { label: 'Clear scrollback', shortcut: App.keyFor('clear'), action: () => this.term.clear() },
         { label: 'Reset terminal', action: () => this.term.reset() },
         '-',
-        { label: 'Close', icon: 'x', shortcut: 'Ctrl+Shift+W', action: () => this.close() },
+        { label: 'Close', icon: 'x', shortcut: App.keyFor('closeTab'), action: () => this.close() },
         fromTab ? { label: 'Close others', action: () => App.tabs.filter((t) => t !== this).forEach((t) => t.close(true)) } : null,
         fromTab ? { label: 'Close tabs to the right', action: () => App.tabs.slice(App.tabs.indexOf(this) + 1).forEach((t) => t.close(true)) } : null,
       ]);
@@ -516,8 +531,8 @@
     btn.addEventListener('click', (e) => {
       const r = btn.getBoundingClientRect();
       contextMenu(r.left, r.bottom + 4, [
-        { label: 'New session…', icon: 'plus', shortcut: 'Ctrl+Shift+N', action: () => App.emit('new-session') },
-        { label: 'Quick connect', icon: 'zap', shortcut: 'Ctrl+Shift+K', action: () => $('#qc-input').focus() },
+        { label: 'New session…', icon: 'plus', shortcut: App.keyFor('newSession'), action: () => App.emit('new-session') },
+        { label: 'Quick connect', icon: 'zap', shortcut: App.keyFor('quickConnect'), action: () => $('#qc-input').focus() },
         '-',
         { header: 'Local shell' },
         ...App.localShellMenu(),

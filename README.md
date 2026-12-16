@@ -91,9 +91,13 @@ Settings (a USB stick works too).
 
 **Quality of life (MobaXterm-style)**
 - Copy on select, paste on right click, paste on middle click (all configurable; Shift+right click = menu)
+- Or the Windows Terminal way: `Ctrl+C` copies the selection (without one it interrupts as usual) and `Ctrl+V`
+  pastes; right click copies the selection, otherwise pastes or shows the menu. **Settings → Mouse & clipboard** has
+  presets for PuTTY / MobaXterm, Windows Terminal and Linux terminals
 - Copy from **tmux** with the mouse (`set -g mouse on`) and from vim / neovim: OSC 52 puts their selection on the
   clipboard; Shift+drag selects in Vytty itself
-- Confirmation before pasting multiple lines
+- Confirmation before pasting multiple lines, and optionally before pasting a line that ends with Enter (it would
+  run at once); "Paste without Enter" drops the line break
 - **Multi-exec**: type once into every tab at the same time (per-tab opt-out)
 - SFTP side panel for the active SSH tab:
   - **follows the terminal**: `cd` in the shell (or switch tmux panes) and the panel goes along, without typing
@@ -185,6 +189,10 @@ In MobaXterm, right-click **User sessions → Export all sessions to file** (or 
 
 ## Keyboard shortcuts
 
+The defaults; **Settings → Keyboard** changes them (add or remove keys per action, a key given to another action
+moves there). With **Ctrl+C copies the selection, Ctrl+V pastes** (Settings → Mouse & clipboard) `Ctrl+C` and
+`Ctrl+V` work as in Windows Terminal as well.
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+N` | New session |
@@ -272,7 +280,9 @@ Rust command (`crates/vytty-core` holds the logic, `src-tauri` the window).
 Vytty to przenośny (portable) terminal SSH / Telnet / Serial i lokalna konsola: drzewo sesji z
 folderami, zaszyfrowany sejf haseł dla każdej sesji, podświetlanie składni (logi, usługi, adresy, błędy; reguły dla routerów i
 switchy włączają się same, gdy na ekranie jest ich prompt), dzienne pliki logów per host (`hostname#RRRR-MM-DD.log` -
-wszystkie sesje na ten sam host danego dnia dopisują się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem (także z tmux z myszą, OSC 52), multi-exec, podział ekranu na dwie sesje (przeciągnij zakładkę na połowę okna), panel SFTP
+wszystkie sesje na ten sam host danego dnia dopisują się do jednego pliku), kopiowanie po zaznaczeniu i wklejanie prawym przyciskiem albo jak w Windows Terminal (Ctrl+C kopiuje zaznaczenie,
+Ctrl+V wkleja, prawy przycisk kopiuje albo wkleja; gotowe zestawy PuTTY / Windows Terminal / Linux, skróty klawiszowe do
+zmiany w Ustawienia → Keyboard; także z tmux z myszą, OSC 52), multi-exec, podział ekranu na dwie sesje (przeciągnij zakładkę na połowę okna), panel SFTP
 podążający za `cd` w terminalu, synchronizacja folderów (pliki, które np. Claude Code tworzy na serwerze, od razu
 trafiają do folderu na Windows), sejf z opcją „Zapamiętaj na tym komputerze” (hasło główne wpisujesz raz), snippety,
 18 motywów w trzech stylach (Minimal, Compact, Rounded) i weryfikowane automatyczne aktualizacje (podpis Ed25519,

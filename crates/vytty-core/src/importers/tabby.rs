@@ -205,7 +205,8 @@ fn settings_patch(cfg: &Value) -> (Map<String, Value>, Vec<String>) {
         let v = match r {
             "menu" => "menu",
             "off" => "none",
-            _ => "paste", // "paste", "clipboard" (copy a selection, else paste)
+            "clipboard" => "smart", // copy a selection, else paste
+            _ => "paste",
         };
         p.insert("rightClick".into(), json!(v));
         list.push(format!("Right click: {v}"));
@@ -691,7 +692,7 @@ terminal:
         assert_eq!(st["fontFamily"], json!("'Cascadia Code', monospace"));
         assert_eq!(st["fontSize"], json!(13));
         assert_eq!(st["cursorStyle"], json!("bar"));
-        assert_eq!(st["rightClick"], json!("paste"));
+        assert_eq!(st["rightClick"], json!("smart"), "Tabby's clipboard: copy a selection, else paste");
         assert_eq!(st["bell"], json!("sound"));
         assert_eq!(st["theme"], json!("custom"));
         assert_eq!(st["customTheme"]["term"]["brightBlue"], json!("#a5c7ff"));

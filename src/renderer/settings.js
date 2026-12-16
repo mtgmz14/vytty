@@ -250,20 +250,96 @@
     };
 
     // ----------------------------------------------- terminal & mouse
-    sections['Mouse & clipboard'] = () => [
-      el('h3', { text: 'Mouse & clipboard' }),
-      check('copyOnSelect', 'Copy selected text to the clipboard automatically'),
-      check('trimSelection', 'Trim trailing spaces from copied lines'),
-      check('remoteCopy', 'Let programs on the server copy to the clipboard', 'tmux, vim and others (OSC 52). With tmux "set -g mouse on", select with the mouse and it is copied; or hold Shift to select in Vytty instead of tmux.'),
-      field('Right click', select('rightClick', [['paste', 'Paste clipboard'], ['menu', 'Show context menu'], ['none', 'Do nothing']]), 'Shift + right click always opens the context menu'),
-      field('Middle click', select('middleClick', [['paste', 'Paste clipboard'], ['none', 'Do nothing']])),
-      check('confirmMultilinePaste', 'Ask before pasting multiple lines'),
-      field('Word separators (double-click selection)', text('wordSeparator')),
-      el('h4', { text: 'Behaviour' }),
-      field('Bell', select('bell', [['none', 'Off'], ['visual', 'Flash'], ['sound', 'Sound'], ['both', 'Sound and flash']]), 'What happens when a program rings the bell - for example Backspace on an empty line.'),
-      check('reconnectKey', 'Press R in a disconnected tab to reconnect'),
-      check('confirmCloseConnected', 'Ask before closing a connected session', 'Closing a tab or quitting Vytty while sessions are connected. "Do not ask again" in that question turns this off.'),
-    ];
+    sections['Mouse & clipboard'] = () => {
+      // A preset sets several options at once; each stays changeable below,
+      // and the preset that matches them is marked.
+      const presets = el('div.segmented', VyttyKeys.PRESETS.map(([id, name, values]) => el('button', {
+        type: 'button', dataset: { preset: id }, on: { click: () => { Object.assign(s, values); save(); rerender(); } },
+      }, name)));
+      const mark = () => { const like = VyttyKeys.presetOf(s); for (const b of presets.children) b.classList.toggle('active', b.dataset.preset === like); };
+      mark();
+      return el('div', { on: { change: () => setTimeout(mark) } },
+        el('h3', { text: 'Mouse & clipboard' }),
+        el('div.field', el('span', 'Preset', help('Sets copy on select, right and middle click and Ctrl+C / Ctrl+V the way these programs do.')), presets),
+        check('copyOnSelect', 'Copy selected text to the clipboard automatically'),
+        check('smartCopyPaste', 'Ctrl+C copies the selection, Ctrl+V pastes', 'Without a selection Ctrl+C interrupts as usual (^C). Ctrl+Shift+C / Ctrl+Shift+V keep working; all keys: Settings → Keyboard.'),
+        check('trimSelection', 'Trim trailing spaces from copied lines'),
+        check('remoteCopy', 'Let programs on the server copy to the clipboard', 'tmux, vim and others (OSC 52). With tmux "set -g mouse on", select with the mouse and it is copied; or hold Shift to select in Vytty instead of tmux.'),
+        field('Right click', select('rightClick', [
+          ['paste', 'Paste clipboard'],
+          ['smart', 'Copy the selection, otherwise paste'],
+          ['smart-menu', 'Copy the selection, otherwise show the menu'],
+          ['menu', 'Show context menu'],
+          ['none', 'Do nothing'],
+        ]), 'Shift + right click always opens the context menu'),
+        field('Middle click', select('middleClick', [['paste', 'Paste clipboard'], ['none', 'Do nothing']])),
+        check('confirmMultilinePaste', 'Ask before pasting multiple lines'),
+        check('confirmPasteEnter', 'Ask before pasting text that ends with Enter', 'A line break at the end runs the command at once, even a single line.'),
+        field('Word separators (double-click selection)', text('wordSeparator')),
+        el('h4', { text: 'Behaviour' }),
+        field('Bell', select('bell', [['none', 'Off'], ['visual', 'Flash'], ['sound', 'Sound'], ['both', 'Sound and flash']]), 'What happens when a program rings the bell - for example Backspace on an empty line.'),
+        check('reconnectKey', 'Press R in a disconnected tab to reconnect'),
+        check('confirmCloseConnected', 'Ask before closing a connected session', 'Closing a tab or quitting Vytty while sessions are connected. "Do not ask again" in that question turns this off.'));
+    };
+
+    // ------------------------------------------------------- keyboard
+    sections.Keyboard = () => {
+      const rows = el('div.key-rows');
+      let recording = null;
+      const paint = () => {
+        const map = VyttyKeys.keymap(s, { smart: false });
+        const smart = s.smartCopyPaste ? Object.fromEntries(VyttyKeys.SMART.map(([k, id]) => [id, k])) : {};
+        rows.replaceChildren(...VyttyKeys.ACTIONS.map(([id, label]) => {
+          const chip = (k, removable) => el('span.key-chip', el('kbd', { text: k }), removable
+            ? el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => { set('keys', VyttyKeys.unassign(s, id, k)); paint(); } } }, icon('x', 10))
+            : null);
+          const add = el('button.icon-btn.key-add', { type: 'button', title: 'Add a key', on: { click: () => record(add, id) } }, icon('plus', 12));
+          const own = s.keys && Array.isArray(s.keys[id]);
+          const reset = own ? el('button.btn.small', { type: 'button', on: { click: () => { const k = { ...s.keys }; delete k[id]; set('keys', k); paint(); } } }, 'Default') : null;
+          return el('div.key-row', el('span.key-name', { text: label }),
+            el('span.key-list', ...VyttyKeys.keysOf(map, id).map((k) => chip(k, true)), smart[id] ? chip(smart[id], false) : null, add), reset);
+        }), el('div.key-row', el('span.key-name', { text: 'Go to tab 1…9' }), el('span.key-list', el('span.key-chip', el('kbd', { text: 'Alt+1…9' })))));
+      };
+      // The next key pressed on the button becomes a key of the action;
+      // Escape or clicking elsewhere cancels.
+      const record = (btn, id) => {
+        if (recording) return;
+        recording = btn;
+        btn.replaceChildren(el('span', { text: 'Press keys…' }));
+        btn.classList.add('recording');
+        btn.focus();
+        const stop = () => {
+          btn.removeEventListener('keydown', onKey, true);
+          btn.removeEventListener('blur', stop);
+          recording = null;
+          paint();
+        };
+        const onKey = (e) => {
+          const plain = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+          if (e.key === 'Tab' && plain) return; // moves the focus: cancels
+          e.preventDefault();
+          e.stopPropagation();
+          if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(e.key)) return;
+          if (e.key === 'Escape' && plain) { stop(); return; }
+          const key = VyttyKeys.combo(e);
+          const why = VyttyKeys.problem(key) || (s.smartCopyPaste && VyttyKeys.SMART.some(([k]) => k === key) ? `${key} is set in Mouse & clipboard` : '');
+          if (why) { toast(`${key}: ${why}`, 'error', 2500); return; }
+          const r = VyttyKeys.assign(s, id, key);
+          set('keys', r.keys);
+          if (r.from) toast(`${key} removed from "${VyttyKeys.LABELS[r.from]}"`, 'info', 2500);
+          else if (id !== 'copy' && VyttyKeys.isControlChar(key)) toast(`${key} no longer reaches programs in the terminal`, 'info', 3000);
+          stop();
+        };
+        btn.addEventListener('keydown', onKey, true);
+        btn.addEventListener('blur', stop);
+      };
+      paint();
+      return [
+        el('h3', { text: 'Keyboard' }),
+        rows,
+        el('div.btn-row', el('button.btn.small', { type: 'button', on: { click: () => { set('keys', {}); paint(); } } }, 'Restore all defaults')),
+      ];
+    };
 
     // ----------------------------------------------------- highlighting
     sections.Highlighting = () => {
@@ -402,7 +478,7 @@
       el('div', { style: { marginTop: '16px' } }, el('button.btn.small', { type: 'button', on: { click: () => vytty.win.devtools() } }, 'Developer tools')),
     ];
 
-    const icons = { Appearance: 'palette', 'Mouse & clipboard': 'copy', Highlighting: 'code', Logging: 'logs', Connections: 'server', 'Vault & security': 'lock', Credentials: 'key', 'Import / export': 'download', Integrations: 'link', About: 'info' };
+    const icons = { Appearance: 'palette', 'Mouse & clipboard': 'copy', Keyboard: 'keyboard', Highlighting: 'code', Logging: 'logs', Connections: 'server', 'Vault & security': 'lock', Credentials: 'key', 'Import / export': 'download', Integrations: 'link', About: 'info' };
     const nav = el('div.settings-nav');
     const content = el('div.settings-content');
     let current = sections[section] ? section : 'Appearance';

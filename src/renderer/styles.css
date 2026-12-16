@@ -338,6 +338,16 @@ select.input { padding-right: 4px; }
 .segmented button { border: 0; background: var(--surface); color: var(--muted); padding: 0 12px; height: var(--ctl-h); cursor: pointer; }
 .segmented button + button { border-left: 1px solid var(--border); }
 .segmented button.active { background: var(--active); color: var(--text); }
+.field > .segmented { margin-bottom: 0; align-self: flex-start; }
+
+/* Settings -> Keyboard */
+.key-rows { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+.key-row { display: grid; grid-template-columns: 210px 1fr auto; align-items: center; gap: 8px; min-height: var(--ctl-h); }
+.key-name { font-size: 12.5px; }
+.key-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.key-chip { display: inline-flex; align-items: center; gap: 1px; }
+.key-chip .icon-btn { height: 18px; min-width: 18px; padding: 0 2px; }
+.key-add.recording { border: 1px dashed var(--accent); color: var(--text); font-size: 12px; padding: 0 8px; }
 
 /* ------------------------------------------------------------ modal */
 #overlay { position: fixed; inset: 0; background: var(--overlay); display: none; align-items: center; justify-content: center; z-index: 100; }

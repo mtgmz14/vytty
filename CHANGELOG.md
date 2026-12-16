@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.18.0 - 2026-12-16
+
+**Copy, paste and keys the way you are used to** (#12)
+- Settings → Mouse & clipboard:
+  - **Ctrl+C copies the selection, Ctrl+V pastes**: as in Windows Terminal. Ctrl+C copies selected text and clears
+    the selection; with nothing selected it interrupts as before (^C). Ctrl+V pastes (with the usual questions)
+    instead of sending ^V. Off by default; Ctrl+Shift+C / Ctrl+Shift+V keep working either way.
+  - Right click has two more choices: **Copy the selection, otherwise paste** (Windows Terminal, the classic
+    console) and **Copy the selection, otherwise show the menu**.
+  - **Ask before pasting text that ends with Enter**: a single line with a line break at the end runs at once,
+    so an accidental right click can start a command. The question (also the one for several lines) offers
+    "Paste without Enter".
+  - **Presets**: PuTTY / MobaXterm (the defaults: copy on select, right click pastes), Windows Terminal, Linux
+    (GNOME Terminal, Konsole: right click opens the menu, middle click pastes). A preset only sets the options
+    below it; each can still be changed.
+- New **Settings → Keyboard**: every shortcut can be changed. Add keys to an action (click +, press the keys),
+  remove them, or restore the defaults; a key already used by another action moves to the new one. Keys that
+  would get in the way of typing are refused (plain letters, Ctrl+Alt = AltGr for ą, ę, @...). Menus, the welcome
+  page and button tooltips show the keys in use.
+- The Tabby import maps Tabby's "copy a selection, else paste" right click to the new right click mode.
+- Nothing changes unless you change it: the defaults are the same as in 0.17.
+
 ## 0.17.0 - 2026-12-10
 
 **Windows installer (MSI)**
