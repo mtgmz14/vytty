@@ -37,7 +37,7 @@ Settings (a USB stick works too).
 - Per-session name, color, highlight profile, logging on/off, startup commands and notes
 - Quick connect bar: `user@host:22`, `ssh -p 2222 host`, `telnet host 23`, a serial port and its speed, a local shell
 - Duplicate, open all sessions in a folder, save a quick-connect tab as a session
-- Import / export (passwords optionally included, encrypted with an export password)
+- Vytty JSON import and export with optional settings, snippets and password-protected vault entries
 - **Import from MobaXterm** (`.mxtsessions` / `MobaXterm.ini`): folders (nested), hosts, ports, users, key paths, SSH gateways and serial settings for hundreds of sessions at once; SSH/Telnet/Serial/Shell/SFTP mapped, other types skipped and reported — reads the username from the session field, the host (`user@host`) or the session name, so it lines up with your credentials
 
 **Integrations**
@@ -165,6 +165,24 @@ installed with winget are updated with `winget upgrade`.
 scanners may flag a new release. Since 0.11 there is no self-extracting launcher any more - just one executable. See
 [docs/PODPISYWANIE.md](docs/PODPISYWANIE.md) (Polish) for what triggers these alarms, free signing options and what to
 send to your security team.
+
+## Moving sessions and settings between copies of Vytty
+
+Open **Settings → Import / export → Vytty**. **Export sessions & settings…** always saves the session tree and
+credential profiles. Check **Include application settings** for all five groups or choose individual ones.
+You can move the appearance and terminal preferences, mouse and keyboard options, highlighting profiles and rules,
+snippets, and connection and logging preferences.
+
+Enter an export password to include encrypted vault entries for the sessions and credential profiles.
+**Session details, settings and snippet text remain readable in the JSON file.** Check them before sharing it.
+
+In **Import sessions & settings…**, review the counts and select which settings to replace. Settings start
+unchecked. Uncheck **Add sessions** to restore settings without adding duplicate sessions. Selected lists replace
+the current lists, including when the file contains zero entries. Only import files you trust.
+
+The log directory, folder sync jobs, external tools, NetBox, link handling, sidebar layout and update preferences
+stay local. Paths stored in individual sessions, such as SSH key paths, still travel with the session.
+The file is still `vytty-sessions` version 1. Older files work and older releases ignore the optional `settings` field.
 
 ## Migrating from MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby
 

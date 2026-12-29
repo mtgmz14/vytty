@@ -610,6 +610,80 @@
     eq(App.settings.keys, {}, 'defaults restored');
     document.querySelector('.modal')._close(null);
 
+    step = 'Vytty export and selective import';
+    {
+      const settings = App.Settings.open('Import / export');
+      const dialog = async (label) => {
+        const btn = [...document.querySelectorAll('.settings-content button')].find((b) => b.textContent.startsWith(label));
+        btn.click();
+        await until(() => document.querySelectorAll('.modal').length === 2, label);
+        return document.querySelector('.modal:last-child');
+      };
+      const check = (box, label) => [...box.querySelectorAll('label.check')].find((l) => l.textContent.startsWith(label)).querySelector('input');
+      const submit = (box) => box.querySelector('.modal-footer .btn.primary').click();
+      const count = App.tree.sessions.length;
+      const originalSize = App.settings.fontSize;
+      const exportButton = 'Export sessions';
+      const importButton = 'Import sessions';
+      let box = await dialog(exportButton);
+      ok(!box.querySelector(':checked'), 'export settings are opt-in');
+      submit(box);
+      await until(async () => (await vytty.sessions.importRead()).version === 1, 'sessions-only file');
+      const old = await vytty.sessions.importRead();
+      eq([old.format, old.sessions.length, 'settings' in old, 'secrets' in old], ['vytty-sessions', count, false, false], 'unchanged v1 export');
+      box = await dialog(importButton);
+      eq(box.querySelectorAll('input[type=checkbox]').length, 1, 'no settings in the old file');
+      box._close(null);
+
+      App.settings.snippets = [{ id: 'my-snippet', name: 'Time', text: 'date' }];
+      box = await dialog(exportButton);
+      check(box, 'Include application settings').click();
+      box.querySelector('input[type=password]').value = 'export-pw';
+      await shot('10-vytty-export');
+      submit(box);
+      await until(async () => !!(await vytty.sessions.importRead()).secrets, 'encrypted secrets in export');
+      const file = await vytty.sessions.importRead();
+      eq([file.settings.fontSize, file.settings.snippets[0].text, file.settings.customTheme.name], [originalSize, 'date', 'Night'], 'portable settings written');
+      ok(!('dir' in file.settings.logging) && !('integrations' in file.settings) && !('folderSync' in file.settings), 'machine settings omitted');
+      ok(!JSON.stringify(file).includes('e2e-pass'), 'no plaintext vault passwords');
+
+      App.settings.snippets = [];
+      App.settings.fontSize = originalSize + 1;
+      await App.saveSettings();
+      box = await dialog(importButton);
+      eq(box.querySelectorAll(':checked').length, 1, 'only sessions selected by default');
+      check(box, 'Replace selected').click();
+      box.querySelector('.modal-footer .btn:not(.primary)').click();
+      eq([App.tree.sessions.length, App.settings.snippets.length], [count, 0], 'cancel changes nothing');
+      box = await dialog(importButton);
+      check(box, 'Add sessions').click();
+      check(box, 'Snippets').click();
+      ok(check(box, 'Replace selected').indeterminate, 'partial selection');
+      await shot('11-vytty-import');
+      submit(box);
+      await until(() => App.settings.snippets.length === 1, 'settings only');
+      const saved = await vytty.settings.get();
+      eq([saved.snippets[0].text, saved.fontSize, App.tree.sessions.length], ['date', originalSize + 1, count], 'only snippets restored');
+
+      box = await dialog(importButton);
+      submit(box);
+      await until(() => document.querySelector('.modal:last-child input[type=password]'), 'export password prompt');
+      box = document.querySelector('.modal:last-child');
+      box.querySelector('input[type=password]').value = 'export-pw';
+      submit(box);
+      await until(async () => (await vytty.sessions.get()).sessions.length === 2 * count, 'sessions added');
+      const imported = App.tree.sessions.slice(count).find((s) => s.name === 'e2e-switch');
+      eq([(await vytty.vault.get(imported.id)).password, App.settings.fontSize], ['e2e-pass', originalSize + 1], 'remapped secret, settings unchanged');
+      box = await dialog(importButton);
+      check(box, 'Add sessions').click();
+      check(box, 'Appearance').click();
+      submit(box);
+      await until(() => App.settings.fontSize === originalSize, 'appearance restored');
+      eq([App.active.term.options.fontSize, (await vytty.settings.get()).fontSize], [originalSize, originalSize], 'live and saved terminal preferences');
+      document.querySelector('.modal')._close(null);
+      await settings;
+    }
+
     step = 'icon alignment';
     if (alignment.length) throw new Error(`icons not centred on their text:\n  ${alignment.join('\n  ')}`);
 

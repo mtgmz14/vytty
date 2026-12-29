@@ -444,8 +444,9 @@
         el('h3', { text: 'Import / export' }),
         el('h4', { text: 'Vytty' }),
         el('div.btn-row',
-          el('button.btn', { type: 'button', on: { click: exportSessions } }, icon('download', 14), 'Export…'),
-          el('button.btn', { type: 'button', on: { click: importSessions } }, icon('upload', 14), 'Import Vytty file…')),
+          el('button.btn', { type: 'button', on: { click: exportSessions } }, icon('download', 14), 'Export sessions & settings…'),
+          el('button.btn', { type: 'button', on: { click: importSessions } }, icon('upload', 14), 'Import sessions & settings…')),
+        el('p.muted', { text: 'Settings and passwords are optional. Log folders, sync jobs, tools, integrations and sidebar layout stay on this computer.' }),
         el('h4', { text: 'Import from other tools' }),
         el('div.btn-row', IMPORTS.map(importBtn)),
         el('div.btn-row', el('button.btn', { type: 'button', on: { click: bulkPasswords } }, icon('key', 14), 'Add passwords in bulk…')),
@@ -493,20 +494,88 @@
     await App.saveSettings();
   }
 
+  function settingsChoices(groups, label) {
+    const all = el('input', { type: 'checkbox' });
+    const items = groups.map(([name, patch]) => ({ name, patch, cb: el('input', { type: 'checkbox' }) }));
+    const selected = () => items.filter((item) => item.cb.checked);
+    all.addEventListener('change', () => { for (const { cb } of items) cb.checked = all.checked; });
+    const update = () => {
+      const n = selected().length;
+      all.checked = n === items.length;
+      all.indeterminate = n > 0 && !all.checked;
+    };
+    return {
+      body: el('div', el('label.check', all, el('strong', { text: label })),
+        el('div', { style: { marginLeft: '22px' }, on: { change: update } },
+          items.map(({ name, cb }) => el('label.check', cb, el('span', { text: name }))))),
+      patch: () => Object.assign({}, ...selected().map((item) => item.patch)),
+    };
+  }
+
   async function exportSessions() {
-    const r = await inputBox('Export sessions', 'Export password (optional - leave empty to export without passwords)', { password: true });
-    if (r === null) return;
-    if (r.value && !App.vault.unlocked) { toast('Unlock the vault to export passwords', 'error'); return; }
+    const choices = settingsChoices(VyttySettings.groups(App.settings), 'Include application settings');
+    const password = el('input.input', { type: 'password', autocomplete: 'new-password', placeholder: 'Leave empty to omit passwords' });
+    const ok = await modal({
+      title: 'Export Vytty sessions', width: 490,
+      body: [
+        el('p', { text: 'The file includes all sessions, folders and credential profiles.' }),
+        choices.body,
+        el('label.field', el('span', { text: 'Export password (optional)' }), password),
+        el('p.muted', { text: 'Only saved passwords and other vault secrets are encrypted. Sessions, settings and snippet text are readable in the JSON file.' }),
+      ],
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Export…', value: true, primary: true }],
+    });
+    if (!ok) return;
+    if (password.value && !App.vault.unlocked) { toast('Unlock the vault to export passwords', 'error'); return; }
     try {
-      const file = await vytty.sessions.export(App.tree, r.value || null);
+      const file = await vytty.sessions.export(App.tree, password.value || null, choices.patch());
       if (file) toast(`Exported to ${file}`, 'ok');
     } catch (e) { toast(e.message, 'error'); }
   }
 
   async function importSessions() {
-    let data;
-    try { data = await vytty.sessions.importRead(); } catch (e) { toast(e.message, 'error'); return; }
-    if (!data) return;
+    try {
+      const data = await vytty.sessions.importRead();
+      if (!data) return;
+      const groups = VyttySettings.groups(data.settings);
+      const sessions = data.sessions?.length || 0;
+      const folders = data.folders?.length || 0;
+      const credentials = data.credentials?.length || 0;
+      const tree = el('input', { type: 'checkbox', checked: !!(sessions || folders || credentials) });
+      const choices = groups.length ? settingsChoices(groups, 'Replace selected application settings') : null;
+      if (!tree.checked && !choices) { toast('Nothing to import in this file', 'error'); return; }
+      const ok = await modal({
+        title: 'Import from Vytty', width: 490,
+        body: [
+          tree.checked ? el('label.check', tree, el('span', { text: `Add sessions (${sessions}), folders (${folders}) and credential profiles (${credentials})` })) : null,
+          data.secrets ? el('p.muted', { text: App.vault.unlocked ? 'You can enter the export password when adding sessions.' : 'Vault locked. Saved passwords will be skipped.' }) : null,
+          choices ? choices.body : null,
+          choices ? el('p.muted', { text: 'Checked settings replace the corresponding values and lists on this computer. Only use settings from a file you trust.' }) : null,
+        ],
+        buttons: [{ label: 'Cancel', value: false }, { label: 'Import', value: true, primary: true, validate: () => {
+          if (tree.checked || (choices && Object.keys(choices.patch()).length)) return true;
+          toast('Select something to import', 'error');
+          return false;
+        } }],
+      });
+      if (!ok) return;
+      const patch = choices?.patch() || {};
+      if (tree.checked) await addSessions(data);
+      if (Object.keys(patch).length) {
+        const next = VyttySettings.merge(App.settings, patch);
+        await vytty.settings.save(next);
+        Object.assign(App.settings, next);
+        App.applyTheme();
+        App.emit('settings');
+        App.emit('layout');
+        toast(tree.checked ? `Imported ${sessions} sessions and settings` : 'Imported settings', 'ok');
+      } else {
+        toast(`Imported ${sessions} sessions`, 'ok');
+      }
+    } catch (e) { toast(e.message, 'error'); }
+  }
+
+  async function addSessions(data) {
     const folderMap = {};
     const idMap = {};
     for (const f of data.folders || []) folderMap[f.id] = uid();
@@ -538,7 +607,6 @@
       }
     }
     await App.saveTree();
-    toast(`Imported ${(data.sessions || []).length} sessions`, 'ok');
   }
 
   // Attach passwords in bulk. The user pastes one session per line:

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.0 - 2026-12-29
+
+**Move settings between copies of Vytty** (#14)
+- In Settings → Import / export, choose which preferences to include with your sessions. You can select appearance
+  and terminal, mouse and keyboard, highlighting and custom rules, snippets, or connections and logging.
+- Preview the file before importing. Settings start unchecked. Clear **Add sessions** to restore just the settings
+  you select, without duplicating sessions. Selected lists replace your current lists.
+- Local log paths, folder sync, external tools, integrations, sidebar layout and update preferences stay on this computer.
+- Existing Vytty files still work. An export password encrypts vault entries. Session details, settings and snippets
+  remain readable in the JSON file.
+
 ## 0.18.0 - 2026-12-16
 
 **Copy, paste and keys the way you are used to** (#12)

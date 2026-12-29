@@ -110,7 +110,7 @@
     sessions: {
       get: () => call('sessions:get'),
       save: (tree) => call('sessions:save', tree),
-      export: (tree, pw) => call('sessions:export', tree, pw),
+      export: (tree, pw, settings) => call('sessions:export', tree, pw, settings),
       importRead: () => call('sessions:importRead'),
       importSecrets: (blob, pw, idMap) => call('sessions:importSecrets', blob, pw, idMap),
       importFormats: () => call('import:formats'),

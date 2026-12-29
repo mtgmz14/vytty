@@ -52,6 +52,20 @@ fn is_dir(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+async fn sessions_file(window: &WebviewWindow, st: &App, export: bool) -> Option<PathBuf> {
+    // The test driver uses a throwaway data directory and cannot click a native picker.
+    if cfg!(debug_assertions) && st.e2e.is_some() {
+        return Some(st.paths.data_dir.join("e2e-export.json"));
+    }
+    let mut opts = Opts { filters: filters_of("Vytty sessions", &["json"]), ..Default::default() };
+    if export {
+        opts.file_name = Some(format!("vytty-sessions-{}.json", vytty_core::exporters::today()));
+        dialogs::save_file(window, opts).await
+    } else {
+        dialogs::open_file(window, opts).await
+    }
+}
+
 async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &str, args: Vec<Value>) -> Result<Value> {
     let a = |i| arg(&args, i);
     let a_s = |i| arg_s(&args, i);
@@ -90,10 +104,15 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         "sessions:export" => {
             let tree = a(0);
             let pw = a_s(1);
-            let o = Opts { file_name: Some(format!("vytty-sessions-{}.json", vytty_core::exporters::today())), filters: filters_of("Vytty sessions", &["json"]), ..Default::default() };
-            let Some(file) = dialogs::save_file(window, o).await else { return Ok(Value::Null) };
+            let Some(file) = sessions_file(window, st, true).await else { return Ok(Value::Null) };
             let credentials = tree.get("credentials").filter(|c| c.is_array()).cloned().unwrap_or(json!([]));
             let mut out = json!({ "format": "vytty-sessions", "version": 1, "folders": tree["folders"], "sessions": tree["sessions"], "credentials": credentials });
+            // Optional in v1. The renderer sends only the selected portable fields.
+            if let Some(Value::Object(settings)) = args.get(2) {
+                if !settings.is_empty() {
+                    out["settings"] = Value::Object(settings.clone());
+                }
+            }
             if !pw.is_empty() {
                 let mut ids: Vec<String> = tree["sessions"].as_array().map(|a| a.iter().map(|x| s(x.get("id"))).collect()).unwrap_or_default();
                 ids.extend(credentials.as_array().map(|a| a.iter().map(|c| format!("cred:{}", s(c.get("id")))).collect::<Vec<_>>()).unwrap_or_default());
@@ -103,8 +122,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             json!(file)
         }
         "sessions:importRead" => {
-            let o = Opts { filters: filters_of("Vytty sessions", &["json"]), ..Default::default() };
-            let Some(file) = dialogs::open_file(window, o).await else { return Ok(Value::Null) };
+            let Some(file) = sessions_file(window, st, false).await else { return Ok(Value::Null) };
             let data: Value = serde_json::from_str(std::fs::read_to_string(&file)?.trim_start_matches('\u{feff}'))?;
             if s(data.get("format")) != "vytty-sessions" {
                 bail!("Not a Vytty sessions file");
