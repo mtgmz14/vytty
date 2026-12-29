@@ -639,6 +639,7 @@
       box = await dialog(exportButton);
       check(box, 'Include application settings').click();
       box.querySelector('input[type=password]').value = 'export-pw';
+      await wait(200); // let the webview paint the new dialog before capturing the display
       await shot('10-vytty-export');
       submit(box);
       await until(async () => !!(await vytty.sessions.importRead()).secrets, 'encrypted secrets in export');
@@ -659,6 +660,7 @@
       check(box, 'Add sessions').click();
       check(box, 'Snippets').click();
       ok(check(box, 'Replace selected').indeterminate, 'partial selection');
+      await wait(200);
       await shot('11-vytty-import');
       submit(box);
       await until(() => App.settings.snippets.length === 1, 'settings only');
