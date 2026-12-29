@@ -610,6 +610,14 @@
     eq(App.settings.keys, {}, 'defaults restored');
     document.querySelector('.modal')._close(null);
 
+    step = 'overlapping settings saves';
+    {
+      const sizes = Array.from({ length: 12 }, (_, i) => 10 + i);
+      const saved = await Promise.all(sizes.map((fontSize) => vytty.settings.save({ ...App.settings, fontSize })));
+      eq(saved.map((s) => s.fontSize), sizes, 'each save reads back its own settings');
+      await App.saveSettings();
+    }
+
     step = 'Vytty export and selective import';
     {
       const settings = App.Settings.open('Import / export');

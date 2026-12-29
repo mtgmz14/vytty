@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.19.0 - 2026-12-29
+## 0.19.1 - 2026-12-29
 
 **Move settings between copies of Vytty** (#14)
 - In Settings → Import / export, choose which preferences to include with your sessions. You can select appearance
@@ -10,6 +10,7 @@
 - Local log paths, folder sync, external tools, integrations, sidebar layout and update preferences stay on this computer.
 - Existing Vytty files still work. An export password encrypts vault entries. Session details, settings and snippets
   remain readable in the JSON file.
+- Fixed overlapping saves when closing Settings or importing preferences while an automatic save is in progress.
 
 ## 0.18.0 - 2026-12-16
 

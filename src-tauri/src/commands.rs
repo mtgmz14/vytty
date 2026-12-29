@@ -78,9 +78,12 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         }
         "settings:get" => st.settings.read().unwrap().clone(),
         "settings:save" => {
+            // An autosave can overlap a dialog closing or an import. Serialize
+            // the entire update, including settings.json.tmp and its readback.
+            let mut current = st.settings.write().unwrap();
             let saved = st.store.save_settings(&a(0))?;
             st.logger.configure(&saved["logging"]);
-            *st.settings.write().unwrap() = saved.clone();
+            *current = saved.clone();
             saved
         }
 
