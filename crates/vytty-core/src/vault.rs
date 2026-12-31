@@ -15,7 +15,7 @@
 //! "none" mode derives the key from a built-in constant so the vault stays
 //! portable without a master password - that is obfuscation, not security,
 //! and the UI says so.
-use crate::util::{random_bytes, read_json, write_json};
+use crate::util::{load_json, random_bytes, read_json, write_json, Loaded};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Result};
@@ -127,6 +127,10 @@ fn open_entry(key: &[u8; 32], id: &str, entry: &Value, unbound: bool) -> Result<
     } else {
         bail!("the entry was not written by this version of the vault")
     }
+}
+
+pub fn is_vault(v: &Value) -> bool {
+    serde_json::from_value::<VaultFile>(v.clone()).is_ok()
 }
 
 struct Inner {
@@ -324,7 +328,10 @@ impl Vault {
     /// What is in the file now: another computer may have changed it.
     fn refresh(&self, g: &mut Inner) -> Result<()> {
         self.load(g);
-        let Some(now) = read_json(&self.file).and_then(|v| serde_json::from_value::<VaultFile>(v).ok()) else { return Ok(()) };
+        // Not readable now: what another computer wrote would be lost.
+        let now = load_json(&self.file).map_err(|e| anyhow!("{} cannot be read: {e}", self.file.display()))?;
+        let Loaded::Json(now) = now else { return Ok(()) };
+        let Ok(now) = serde_json::from_value::<VaultFile>(now) else { return Ok(()) };
         let same = g.data.as_ref().is_some_and(|d| d.salt == now.salt);
         let had_key = g.key.is_some();
         g.data = Some(now);
@@ -341,7 +348,14 @@ impl Vault {
     }
 
     fn persist(&self, data: &VaultFile) -> Result<()> {
-        write_json(&self.file, &serde_json::to_value(data)?)?;
+        let v = serde_json::to_value(data)?;
+        write_json(&self.file, &v)?;
+        // The copy of the last start must not open with a password that is not
+        // used any more, or without one.
+        let bak = crate::store::backup_of(&self.file);
+        if bak.exists() && read_json(&bak).is_none_or(|b| b.get("salt") != v.get("salt")) {
+            write_json(&bak, &v)?;
+        }
         Ok(())
     }
 
@@ -529,6 +543,7 @@ impl Vault {
         self.forget_inner();
         self.set_mark(None);
         let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_file(crate::store::backup_of(&self.file));
         g.data = None;
         g.key = None;
         g.locked_by_user = false;

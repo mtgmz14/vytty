@@ -168,11 +168,41 @@ impl Drop for Part {
     }
 }
 
+/// Being uploaded: gone again on the server unless it became the real file.
+struct RemotePart {
+    sftp: Arc<SftpSession>,
+    path: String,
+    done: bool,
+}
+
+impl Drop for RemotePart {
+    fn drop(&mut self) {
+        if let (false, Ok(rt)) = (self.done, tokio::runtime::Handle::try_current()) {
+            let (sftp, path) = (self.sftp.clone(), wire(&self.path));
+            rt.spawn(async move { sftp.remove_file(path).await });
+        }
+    }
+}
+
+/// What to do with a file that is in the way.
+#[derive(Clone, Copy, PartialEq)]
+enum Taken {
+    Ask,
+    Replace,
+    Skip,
+    Both,
+}
+
 /// One download or upload of any number of files and folders.
 struct Transfer<'a> {
     mgr: &'a Manager,
     id: &'a str,
-    sftp: &'a SftpSession,
+    sftp: &'a Arc<SftpSession>,
+    taken: Taken,
+    /// Files the user chose not to replace.
+    kept: u64,
+    /// Dragged out: empty files of these names are waiting for the content.
+    placeholders: bool,
     op: &'static str,
     /// Bytes to read at most, all files together.
     limit: Option<u64>,
@@ -184,8 +214,8 @@ struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    fn new(mgr: &'a Manager, id: &'a str, sftp: &'a SftpSession, op: &'static str) -> Self {
-        Transfer { mgr, id, sftp, op, limit: None, bytes: 0, files: 0, skipped: vec![], last: Instant::now() }
+    fn new(mgr: &'a Manager, id: &'a str, sftp: &'a Arc<SftpSession>, op: &'static str) -> Self {
+        Transfer { mgr, id, sftp, taken: Taken::Ask, kept: 0, placeholders: false, op, limit: None, bytes: 0, files: 0, skipped: vec![], last: Instant::now() }
     }
 
     fn report(&mut self, name: &str, done: u64, total: u64, force: bool) {
@@ -205,7 +235,72 @@ impl<'a> Transfer<'a> {
     }
 
     fn result(self) -> Value {
-        json!({ "files": self.files, "skipped": self.skipped })
+        json!({ "files": self.files, "skipped": self.skipped, "kept": self.kept })
+    }
+
+    /// `target` is there already: what now? Cancelling ends the transfer.
+    async fn taken(&mut self, target: &str) -> Result<Taken> {
+        if self.taken != Taken::Ask {
+            return Ok(self.taken);
+        }
+        let a = self.mgr.ui.ask(self.id, "exists", json!({ "op": self.op, "target": target })).await.ok_or_else(|| anyhow!(CANCELLED))?;
+        let choice = match s(a.get("choice")).as_str() {
+            "replace" => Taken::Replace,
+            "both" => Taken::Both,
+            "skip" => Taken::Skip,
+            _ => bail!(CANCELLED),
+        };
+        if truthy(a.get("all")) {
+            self.taken = choice;
+        }
+        Ok(choice)
+    }
+
+    /// Where to save what should become `local`. None: not at all.
+    async fn local_place(&mut self, remote: &str, local: &Path) -> Result<Option<PathBuf>> {
+        let Ok(m) = std::fs::symlink_metadata(local) else { return Ok(Some(local.to_path_buf())) };
+        if m.is_dir() {
+            self.skip(remote, anyhow!("a folder with this name is there already"))?;
+            return Ok(None);
+        }
+        if self.placeholders && m.is_file() && m.len() == 0 {
+            return Ok(Some(local.to_path_buf()));
+        }
+        Ok(match self.taken(&local.to_string_lossy()).await? {
+            Taken::Skip => {
+                self.kept += 1;
+                None
+            }
+            Taken::Both => (1..10_000).map(|n| local.with_file_name(names::numbered(&local_base(local), n))).find(|p| std::fs::symlink_metadata(p).is_err()),
+            _ => Some(local.to_path_buf()),
+        })
+    }
+
+    /// The same for a file on the server; the bool: it replaces the one there.
+    async fn remote_place(&mut self, local: &Path, remote: String) -> Result<Option<(String, bool)>> {
+        let Ok(m) = self.sftp.metadata(wire(&remote)).await else { return Ok(Some((remote, false))) };
+        if is_dir_mode(m.permissions) {
+            self.skip(&local.to_string_lossy(), anyhow!("a folder with this name is on the server already"))?;
+            return Ok(None);
+        }
+        Ok(match self.taken(&names::shown(&remote)).await? {
+            Taken::Skip => {
+                self.kept += 1;
+                None
+            }
+            Taken::Both => {
+                let (dir, name) = remote.rsplit_once('/').unwrap_or((".", &remote));
+                let mut n = 1;
+                loop {
+                    let other = join(if dir.is_empty() { "/" } else { dir }, &names::numbered(name, n));
+                    if self.sftp.symlink_metadata(wire(&other)).await.is_err() {
+                        break Some((other, false));
+                    }
+                    n += 1;
+                }
+            }
+            _ => Some((remote, true)),
+        })
     }
 
     async fn download(&mut self, remote: &str, local: &Path) -> Result<()> {
@@ -243,10 +338,85 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    async fn upload(&mut self, local: &Path, remote: &str) -> Result<()> {
+    /// `replace`: there is a file of this name. An upload that is interrupted
+    /// must not leave half a file, so it gets its name when it is complete.
+    async fn upload(&mut self, local: &Path, remote: &str, replace: bool) -> Result<()> {
+        // A link stays a link: the file it leads to is replaced.
+        let target = match replace {
+            true => self.sftp.canonicalize(wire(remote)).await.map(|p| names::from_bytes(p.as_bytes())).unwrap_or_else(|_| remote.to_string()),
+            false => remote.to_string(),
+        };
+        if let Some((mut part, dst)) = self.start_part(&target, replace).await {
+            self.send(local, dst).await?;
+            if self.finish_part(&part.path, &target, replace).await? {
+                part.done = true;
+                self.files += 1;
+                return Ok(());
+            }
+        }
+        // Straight into the file: its folder takes no new files, or the new
+        // file would belong to someone else.
+        let dst = self.sftp.create(wire(&target)).await.map_err(err)?;
+        self.send(local, dst).await?;
+        self.files += 1;
+        Ok(())
+    }
+
+    /// A new file next to the target, as readable as the one it replaces. None:
+    /// that is not possible here.
+    async fn start_part(&self, target: &str, replace: bool) -> Option<(RemotePart, russh_sftp::client::fs::File)> {
+        let old = if replace { Some(self.sftp.metadata(wire(target)).await.ok()?) } else { None };
+        let path = format!("{target}{PART}");
+        let dst = self.sftp.create(wire(&path)).await.ok()?;
+        let part = RemotePart { sftp: self.sftp.clone(), path, done: false };
+        if let Some(old) = old {
+            let new = self.sftp.metadata(wire(&part.path)).await.ok()?;
+            if (old.uid, old.gid) != (new.uid, new.gid) {
+                return None;
+            }
+            if let Some(p) = old.permissions.map(|p| p & 0o7777).filter(|p| new.permissions.map(|n| n & 0o7777) != Some(*p)) {
+                let mode = russh_sftp::protocol::FileAttributes { permissions: Some(p), ..russh_sftp::protocol::FileAttributes::empty() };
+                self.sftp.set_metadata(wire(&part.path), mode).await.ok()?;
+            }
+        }
+        Some((part, dst))
+    }
+
+    /// Gives a finished upload its name. False: the server does not do that.
+    async fn finish_part(&self, part: &str, target: &str, replace: bool) -> Result<bool> {
+        let done = match replace {
+            false => self.sftp.rename(wire(part), wire(target)).await.map(|_| true),
+            true => match self.sftp.posix_rename(wire(part), wire(target)).await {
+                // The older rename does not replace: the old file steps aside,
+                // and comes back if the new one cannot take its place.
+                Ok(false) => {
+                    let aside = format!("{target}{PART}-old");
+                    match self.sftp.rename(wire(target), wire(&aside)).await {
+                        Ok(()) => match self.sftp.rename(wire(part), wire(target)).await {
+                            Ok(()) => {
+                                let _ = self.sftp.remove_file(wire(&aside)).await;
+                                Ok(true)
+                            }
+                            Err(e) => {
+                                let _ = self.sftp.rename(wire(&aside), wire(target)).await;
+                                Err(e)
+                            }
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                r => r,
+            },
+        };
+        match done.map_err(err) {
+            Err(e) if session_gone(&e) => Err(e),
+            r => Ok(r.unwrap_or(false)),
+        }
+    }
+
+    async fn send(&mut self, local: &Path, mut dst: russh_sftp::client::fs::File) -> Result<()> {
         let mut src = tokio::fs::File::open(local).await?;
         let total = src.metadata().await.map(|m| m.len()).unwrap_or(0);
-        let mut dst = self.sftp.create(wire(remote)).await.map_err(err)?;
         let name = local_base(local);
         let mut buf = vec![0u8; 1 << 20];
         let mut done = 0u64;
@@ -261,7 +431,6 @@ impl<'a> Transfer<'a> {
             self.report(&name, done, total, false);
         }
         dst.shutdown().await?;
-        self.files += 1;
         self.report(&name, done, done, true);
         Ok(())
     }
@@ -288,7 +457,8 @@ impl<'a> Transfer<'a> {
     fn get<'b>(&'b mut self, remote: &'b str, is_dir: bool, local: &'b Path) -> futures_util::future::BoxFuture<'b, Result<()>> {
         Box::pin(async move {
             if !is_dir {
-                return match self.download(remote, local).await {
+                let Some(local) = self.local_place(remote, local).await? else { return Ok(()) };
+                return match self.download(remote, &local).await {
                     Ok(()) => Ok(()),
                     Err(e) => self.skip(remote, e),
                 };
@@ -317,7 +487,8 @@ impl<'a> Transfer<'a> {
         })
     }
 
-    fn put(&mut self, local: PathBuf, remote_dir: String) -> futures_util::future::BoxFuture<'_, Result<()>> {
+    /// `fresh`: the folder was made just now, nothing is in it.
+    fn put(&mut self, local: PathBuf, remote_dir: String, fresh: bool) -> futures_util::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let remote = join(&remote_dir, &local_base(&local));
             let is_dir = match tokio::fs::metadata(&local).await {
@@ -325,12 +496,16 @@ impl<'a> Transfer<'a> {
                 Err(e) => return self.skip(&local.to_string_lossy(), e.into()),
             };
             if !is_dir {
-                return match self.upload(&local, &remote).await {
+                let place = if fresh { Some((remote, false)) } else { self.remote_place(&local, remote).await? };
+                let Some((remote, replace)) = place else { return Ok(()) };
+                return match self.upload(&local, &remote, replace).await {
                     Ok(()) => Ok(()),
                     Err(e) => self.skip(&local.to_string_lossy(), e),
                 };
             }
-            if let Err(e) = self.sftp.create_dir(wire(&remote)).await {
+            let made = self.sftp.create_dir(wire(&remote)).await;
+            let fresh = made.is_ok();
+            if let Err(e) = made {
                 // It may be there already.
                 if !self.sftp.metadata(wire(&remote)).await.is_ok_and(|m| is_dir_mode(m.permissions)) {
                     return self.skip(&local.to_string_lossy(), err(e));
@@ -352,7 +527,7 @@ impl<'a> Transfer<'a> {
                     self.skip(&c.to_string_lossy(), anyhow!("a link to a folder"))?;
                     continue;
                 }
-                self.put(c, remote.clone()).await?;
+                self.put(c, remote.clone(), fresh).await?;
             }
             Ok(())
         })
@@ -480,14 +655,18 @@ impl Manager {
         let a = |k: &str| s(args.get(k));
         let list = |k: &str| args.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let mut t = Transfer::new(self, &conn.id, &sftp, if op.starts_with("up") { "upload" } else { "download" });
+        t.placeholders = truthy(args.get("placeholders"));
         let res = match op {
             "download" => t.download(&a("remote"), Path::new(&a("local"))).await,
-            "upload" => t.upload(Path::new(&a("local")), &a("remote")).await,
+            "upload" => match t.remote_place(Path::new(&a("local")), a("remote")).await {
+                Ok(Some((remote, replace))) => t.upload(Path::new(&a("local")), &remote, replace).await,
+                r => r.map(|_| ()),
+            },
             "downloadPaths" => t.download_items(&list("items"), Path::new(&a("localDir"))).await.map(|_| ()),
             _ => {
                 let mut res = Ok(());
                 for l in list("locals") {
-                    res = t.put(PathBuf::from(s(Some(&l))), a("remoteDir")).await;
+                    res = t.put(PathBuf::from(s(Some(&l))), a("remoteDir"), false).await;
                     if res.is_err() {
                         break;
                     }
@@ -568,6 +747,7 @@ impl Manager {
                 let sftp = session(&conn).await.map_err(|e| e.to_string())?;
                 let mut t = Transfer::new(&me, &id2, &sftp, "download");
                 t.limit = Some(DRAG_LIMIT);
+                t.taken = Taken::Replace; // its own folder
                 let files = tokio::select! {
                     biased;
                     _ = conn.cancel_transfers.notified() => Err(anyhow!(CANCELLED)),

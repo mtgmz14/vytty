@@ -20,12 +20,22 @@
   function saver(what, write) {
     let failed = null;
     let timer = null;
+    // One at a time, or an older state could be written last. What changes
+    // meanwhile goes out once, after it.
+    let running = null;
+    let next = null;
+    const start = () => { running = write().finally(() => { running = null; }); return running; };
+    const inTurn = () => {
+      if (!running) return start();
+      if (!next) next = running.catch(() => {}).then(() => { next = null; return start(); });
+      return next;
+    };
     const self = {
       get failed() { return failed; },
       // Throws; for a dialog that shows the error itself.
       async now() {
         clearTimeout(timer);
-        await write();
+        await inTurn();
         if (failed) toast(`${what} saved`, 'ok', 3000, { key: what });
         failed = null;
       },

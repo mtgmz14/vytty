@@ -42,6 +42,12 @@ pub fn ask_again(title: &str, text: &str) -> Answer {
     }
 }
 
+/// Retry / Cancel, before there is a window.
+pub fn ask_retry(title: &str, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL};
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY }
+}
+
 /// The ID the Start menu shortcut of the MSI package carries: with it, the
 /// window of a copy started some other way (e.g. after an update) goes onto a
 /// pinned Vytty taskbar button instead of a button of its own.

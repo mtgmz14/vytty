@@ -115,6 +115,14 @@ impl Folder {
 }
 
 /// The last part of a path on the server.
+/// "a.tar.gz", 2 -> "a.tar (2).gz": a name next to one that is taken.
+pub fn numbered(name: &str, n: usize) -> String {
+    match name.rfind('.').filter(|i| *i > 0) {
+        Some(i) => format!("{} ({n}){}", &name[..i], &name[i..]),
+        None => format!("{name} ({n})"),
+    }
+}
+
 pub fn base(path: &str) -> &str {
     path.rsplit('/').find(|x| !x.is_empty()).unwrap_or("")
 }

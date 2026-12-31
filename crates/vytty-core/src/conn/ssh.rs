@@ -51,11 +51,21 @@ impl Pause {
     fn new(owner: &str) -> Arc<Self> {
         Arc::new(Pause { owner: owner.to_string(), count: AtomicUsize::new(0), last: Mutex::new(Instant::now()) })
     }
-    async fn ask(&self, mgr: &Manager, kind: &str, payload: Value) -> Option<Value> {
+    async fn ask(&self, mgr: &Manager, kind: &str, mut payload: Value) -> Option<Value> {
+        let conn = mgr.get(&self.owner);
+        if let Some(c) = &conn {
+            c.unanswered.store(true, Ordering::SeqCst);
+            if c.headless {
+                payload["for"] = json!(format!("Folder sync with {}", [s(c.session.get("name")), s(c.session.get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_default()));
+            }
+        }
         self.count.fetch_add(1, Ordering::SeqCst);
         let r = mgr.ui.ask(&self.owner, kind, payload).await;
         *self.last.lock().unwrap() = Instant::now();
         self.count.fetch_sub(1, Ordering::SeqCst);
+        if let (Some(c), true) = (&conn, r.is_some()) {
+            c.unanswered.store(false, Ordering::SeqCst);
+        }
         r
     }
     async fn watchdog(&self, timeout: Duration) {
@@ -668,13 +678,10 @@ async fn rsa_hash(h: &Handle<Handler>, is_rsa: bool) -> Option<HashAlg> {
     }
 }
 
-async fn ask_password(cx: &AuthCtx<'_>, sid: &str, label: String) -> Option<String> {
+/// The password, and whether to save it.
+async fn ask_password(cx: &AuthCtx<'_>, sid: &str, label: String) -> Option<(String, bool)> {
     let ans = cx.pause.ask(cx.mgr, "secret", json!({ "title": format!("Log in to {}", cx.host), "label": label, "allowSave": !sid.is_empty() })).await?;
-    let value = s(ans.get("value"));
-    if truthy(ans.get("save")) && !sid.is_empty() {
-        cx.mgr.save_secret(sid, [("password".to_string(), json!(value))].into_iter().collect());
-    }
-    Some(value)
+    Some((s(ans.get("value")), truthy(ans.get("save")) && !sid.is_empty()))
 }
 
 struct AuthCtx<'a> {
@@ -840,14 +847,21 @@ impl Login<'_> {
         let user = self.cx.username;
         let ev = self.cx.ev;
         let sid = s(self.cx.session.get("id"));
+        let mut save = false;
         for attempt in 0..3 {
             if self.password.is_empty() || attempt > 0 {
                 let label = if attempt == 0 { format!("Password for {user}@{}", self.cx.host) } else { format!("Wrong password. Password for {user}@{}", self.cx.host) };
-                self.password = ask_password(&self.cx, &sid, label).await.ok_or_else(|| diag("Authentication cancelled", None))?;
+                (self.password, save) = ask_password(&self.cx, &sid, label).await.ok_or_else(|| diag("Authentication cancelled", None))?;
                 self.asked = true;
             }
             let which = if self.asked { "password" } else { "the saved password" };
-            match h.authenticate_password(user, &self.password).await? {
+            let res = h.authenticate_password(user, &self.password).await?;
+            // Saved once the server has taken it, not before: a wrong one would
+            // be tried first from then on.
+            if save && matches!(res, AuthResult::Success | AuthResult::Failure { partial_success: true, .. }) {
+                self.cx.mgr.save_secret(&sid, [("password".to_string(), json!(self.password))].into_iter().collect());
+            }
+            match res {
                 AuthResult::Success => return authenticated(ev, user, which).map(|_| Round::Done),
                 AuthResult::Failure { remaining_methods, partial_success: true } => return Ok(self.accepted("Password", remaining_methods)),
                 AuthResult::Failure { remaining_methods, .. } => {

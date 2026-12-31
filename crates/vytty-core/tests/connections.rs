@@ -519,6 +519,35 @@ async fn ssh_password_asked_and_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_wrong_password_is_not_saved() {
+    let (addr, _) = ssh_server("SW1#", false).await;
+    let h = harness(&[("hostkey", json!(true)), ("secret", json!({ "value": "tpyo", "save": true }))]);
+    h.mgr.open("c1".into(), json!({ "session": ssh_session("s1", addr) }));
+    until("closed", 10000, || h.rec.closed("c1").is_some()).await;
+    assert!(!h.rec.prompts("secret").is_empty());
+    assert!(h.mgr.vault.get("s1").unwrap().is_empty(), "the server has not taken it");
+}
+
+/// A sync whose login the user cancels waits, and does not ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_without_a_password_asks_once() {
+    let (addr, _) = ssh_server("SW1#", false).await;
+    let h = harness(&[("hostkey", json!(true))]);
+    let job = json!({ "id": "j1", "spec": { "session": ssh_session("s1", addr) }, "remote": "/out", "local": h.dir.join("copy") });
+    h.mgr.sync_start(&job).unwrap();
+    let state = || h.rec.events.lock().unwrap().iter().rev().find_map(|e| match e { Event::SyncStatus { s, .. } => Some(s["state"].clone()), _ => None });
+    until("the cancelled login", 10000, || state() == Some(json!("login"))).await;
+    // The first try again used to come after 5 seconds.
+    tokio::time::sleep(Duration::from_millis(5600)).await;
+    let asked = h.rec.prompts("secret");
+    assert_eq!((asked.len(), state()), (1, Some(json!("login"))));
+    assert_eq!(asked[0]["for"], json!("Folder sync with sw1"));
+    // The user starts it again: it asks again.
+    h.mgr.sync_start(&job).unwrap();
+    until("the second question", 10000, || h.rec.prompts("secret").len() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_via_jump_host_closes_both() {
     let (target, target_live) = ssh_server("TARGET#", false).await;
     let (jump, jump_live) = ssh_server("JUMP#", true).await;

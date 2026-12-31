@@ -110,7 +110,7 @@
   const dotClass = (st, j) => {
     if (!j.enabled) return '';
     if (!st) return 'connecting';
-    return { watching: 'connected', warning: 'connecting', question: 'connecting', connecting: 'connecting', error: 'closed' }[st.state] || '';
+    return { watching: 'connected', warning: 'connecting', question: 'connecting', connecting: 'connecting', login: 'closed', error: 'closed' }[st.state] || '';
   };
 
   function render() {
@@ -124,6 +124,7 @@
     scroll.replaceChildren(...list.map((j) => {
       const st = states.get(j.id);
       const ask = j.enabled && st && st.state === 'question';
+      const login = j.enabled && st && st.state === 'login'; // the user cancelled it
       const info = !j.enabled ? 'Paused' : st ? st.message : 'Starting…';
       const files = st && st.files ? `${st.files} file${st.files === 1 ? '' : 's'} copied${st.last ? ` · last: ${st.last.split('/').pop()}` : ''}` : '';
       return el(`div.sync-row${j.enabled ? '' : '.paused'}`, {
@@ -140,7 +141,8 @@
         el('span.state', { text: files && !ask ? `${info} · ${files}` : info }),
         ask ? el('div.sync-ask',
           el('button.btn.small', { on: { click: () => vytty.sync.answer(j.id, false) } }, 'Keep them here'),
-          el('button.btn.small.danger', { on: { click: () => vytty.sync.answer(j.id, true) } }, 'Delete here too')) : null),
+          el('button.btn.small.danger', { on: { click: () => vytty.sync.answer(j.id, true) } }, 'Delete here too')) : null,
+        login ? el('div.sync-ask', el('button.btn.small', { on: { click: () => start(j) } }, 'Log in…')) : null),
       el('button.icon-btn', { title: j.enabled ? 'Pause' : 'Resume', on: { click: (e) => { e.stopPropagation(); setEnabled(j, !j.enabled); } } }, icon(j.enabled ? 'pause' : 'play', 13)),
       el('button.icon-btn', { title: 'More', on: { click: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); menu(r.left, r.bottom, j); } } }, icon('more', 13)));
     }));

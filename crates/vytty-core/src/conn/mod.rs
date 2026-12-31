@@ -305,6 +305,10 @@ pub struct Conn {
     pub flow: flow::Flow,
     /// The user typed something: auto-login leaves the rest to them.
     typed: AtomicBool,
+    /// A question to the user was cancelled, or nobody has answered it.
+    pub(crate) unanswered: AtomicBool,
+    /// Why it could not connect.
+    pub(crate) failed: Mutex<Option<String>>,
     /// Why to stop. Not part of the output queue, so it takes effect at once.
     stop: Mutex<Option<String>>,
     stopping: tokio::sync::Notify,
@@ -486,6 +490,8 @@ impl Manager {
             ev,
             flow: flow::Flow::default(),
             typed: AtomicBool::new(false),
+            unanswered: AtomicBool::new(false),
+            failed: Mutex::new(None),
             stop: Mutex::new(None),
             stopping: tokio::sync::Notify::new(),
             tasks: Mutex::new(vec![]),
@@ -516,6 +522,7 @@ impl Manager {
             if let Err(e) = res {
                 let d = ssh::explain(&e);
                 c2.ev.fail(&d);
+                *c2.failed.lock().unwrap() = Some(d.text.clone());
                 let _ = c2.out.send(Out::End(format!("Error: {}", d.text)));
             }
         });

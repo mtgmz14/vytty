@@ -5,8 +5,8 @@
 **The window no longer freezes, and can always be closed**
 - Fast clicking could leave a grey or black window that did not react and could only be ended in the Task Manager.
   Several causes are fixed: two panes of a split view taking the focus from each other for ever, a covered window
-  left behind by dialogs that opened and closed at the same moment, a dropped file or link replacing the interface,
-  and an event channel that fell silent after one lost message.
+  left behind by dialogs that opened and closed at the same moment, two file dialogs at once, a dropped file or link
+  replacing the interface, and an event channel that fell silent after one lost message.
 - The close button works even when the interface does not: Vytty notices within 2 seconds and closes, or asks with a
   system dialog when sessions are connected. Closing a second time asks with a system dialog as well.
 - When the process that draws the window crashes, the page is loaded again. When the interface does not answer or does
@@ -21,6 +21,10 @@
 - Questions before deleting name the sessions that use the deleted one as their jump host.
 - Quick connect accepts `user@domain@host` and IPv6 addresses without brackets.
 - What cannot be saved (a full disk, a locked file) is said and tried again, also before quitting.
+- A damaged `sessions.json` or `vault.json` is no longer taken for an empty one: it is kept under another name, the
+  copy from the last start takes its place, and Vytty says so. Opening many sessions at once no longer loses changes.
+- A password is saved in the vault when the server has accepted it, not before. **Add passwords in bulk** shows which
+  session gets one before it saves, and takes passwords with commas and spaces as they are.
 
 **Terminal**
 - Highlighting keeps the program's own colors, is faster on very long lines, and tries out your own rules first: a
@@ -28,6 +32,13 @@
 - The size of the text and the zoom are separate now, so Ctrl+0 returns to your size. Duplicating a tab keeps a
   serial, quick-connect or local tab what it was. Links that programs print open with Ctrl+click.
 - On Windows the terminal treats local shells the way that Windows version needs, so text is not lost when resizing.
+
+**SFTP and folder sync**
+- A file that exists is replaced only after a question: skip, keep both, replace, also for all. An upload that is
+  interrupted leaves no half file on the server.
+- A download goes on after a file that fails and lists what was left out. Transfers can be stopped.
+- Folder sync never deletes what it could not read or was told to skip, asks before it deletes a large part of the
+  files, and keeps local files it did not download. When you cancel its login it waits instead of asking again.
 
 **Imports**
 - **OpenSSH config** is read the way `ssh` reads it: every name on a `Host` line, patterns, settings before the first

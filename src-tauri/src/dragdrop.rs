@@ -103,7 +103,7 @@ pub fn start(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, id: String,
             return;
         };
         st.emit(Event::DragResult { r: json!({ "started": true, "dest": dest, "count": items.len(), "id": id }) });
-        match st.mgr.sftp_op(&id, "downloadPaths", &json!({ "items": items, "localDir": dest })).await {
+        match st.mgr.sftp_op(&id, "downloadPaths", &json!({ "items": items, "localDir": dest, "placeholders": true })).await {
             Ok(r) => st.emit(Event::DragResult { r: json!({ "ok": true, "dest": dest, "count": items.len(), "files": r["files"], "skipped": r["skipped"], "id": id }) }),
             Err(e) => st.emit(Event::DragResult { r: json!({ "ok": false, "dest": dest, "error": e.to_string(), "id": id }) }),
         }

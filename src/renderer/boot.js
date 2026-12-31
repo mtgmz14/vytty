@@ -205,6 +205,7 @@
         enter: false,
         guard: true,
         body: [
+          p.for ? el('p', el('b', { text: p.for })) : null,
           changed
             ? el('div.notice.danger', { text: `The host key for ${p.host}:${p.port} is different from the one saved earlier. This can mean the host was reinstalled or re-keyed, or that someone is intercepting the connection.` })
             : el('p', { text: `First connection to ${p.host}:${p.port}. Check the fingerprint before trusting it.` }),
@@ -224,11 +225,25 @@
         password: !p.plain,
         okLabel: 'Continue',
         guard: true,
-        intro: from ? el('div.server-says', el('span.k', { text: 'The server asks:' }), from.about ? el('p', { text: from.about }) : null, el('p.mono', { text: from.prompt || '(no text)' })) : null,
+        intro: [p.for ? el('p', el('b', { text: p.for })) : null, from ? el('div.server-says', el('span.k', { text: 'The server asks:' }), from.about ? el('p', { text: from.about }) : null, el('p.mono', { text: from.prompt || '(no text)' })) : null],
         checkbox: canSave ? { label: 'Save in vault', checked: true } : null,
       }));
       answer = r ? { value: r.value, save: canSave && r.checked } : null;
       if (r && r.checked && canSave) setTimeout(refreshVault, 500);
+    } else if (kind === 'exists') {
+      const all = el('input', { type: 'checkbox' });
+      const choice = await track(modal({
+        title: p.op === 'upload' ? 'This file is on the server already' : 'This file is here already',
+        width: 520,
+        guard: true,
+        focus: 'cancel',
+        body: [
+          el('p.mono', { style: { overflowWrap: 'anywhere' }, text: p.target }),
+          el('label.check', all, el('span', { text: 'Do the same with the others' })),
+        ],
+        buttons: [{ label: 'Cancel', value: null, left: true }, { label: 'Skip', value: 'skip' }, { label: 'Keep both', value: 'both' }, { label: 'Replace', value: 'replace', danger: true }],
+      }));
+      answer = choice ? { choice, all: all.checked } : null;
     }
     questions.delete(reqId);
     vytty.replyPrompt(reqId, answer);
@@ -326,6 +341,20 @@
     show(last);
   }
 
+  // Files that were damaged when Vytty started (store.rs, check_files).
+  async function damagedFiles(list) {
+    const r = await modal({
+      title: 'Damaged files',
+      width: 540,
+      body: list.map((d) => el('p',
+        el('b', { text: d.file }),
+        ` ${d.kept ? 'is damaged' : 'was missing'}. ${d.restored ? 'The copy from the last start is used, without what changed after it.' : 'Vytty starts without it.'}`,
+        d.kept ? [' The damaged file is kept as ', el('span.mono', { text: d.kept }), '.'] : null)),
+      buttons: [{ label: 'Open data folder', value: 'open' }, { label: 'OK', value: null, primary: true }],
+    });
+    if (r === 'open') vytty.openPath(App.info.dataDir).catch((e) => toast(e.message, 'error'));
+  }
+
   // --------------------------------------------------------- boot
   async function boot() {
     [App.info, App.settings, App.tree] = await Promise.all([vytty.appInfo(), vytty.settings.get(), vytty.sessions.get()]);
@@ -366,6 +395,7 @@
       vytty.win.forceClose();
     });
 
+    if ((App.info.damaged || []).length) await damagedFiles(App.info.damaged);
     await refreshVault();
     await vaultUnlock();
     App.emit('booted');

@@ -59,6 +59,8 @@ pub struct App {
     pub reloaded: AtomicBool,
     /// The UI reported that it cannot start (and shows why).
     pub failed: AtomicBool,
+    /// Damaged data files found at the start (store.rs).
+    pub damaged: Vec<serde_json::Value>,
 }
 
 impl App {
@@ -157,6 +159,21 @@ fn start(launch: Launch, e2e: Option<PathBuf>) -> Arc<App> {
     if let Err(e) = paths.ensure_dirs() {
         fatal("Vytty", &format!("Cannot create the data folder {}: {e}", paths.data_dir.display()));
     }
+    #[cfg_attr(not(windows), allow(clippy::never_loop))]
+    let damaged = loop {
+        match vytty_core::store::check_files(&paths) {
+            Ok(d) => break d,
+            // Starting without it would end with an empty file in its place.
+            Err(e) => {
+                let text = format!("{e}\n\nIt may be in use, or in a cloud folder and not on this computer. Vytty does not start without it, so that nothing is lost.");
+                #[cfg(windows)]
+                if !launch.smoke_test && win::ask_retry("Vytty", &text) {
+                    continue;
+                }
+                fatal("Vytty", &text);
+            }
+        }
+    };
     let store = Arc::new(Store::new(paths.clone()));
     let settings = Arc::new(RwLock::new(store.get_settings()));
     let logger = Logger::new(paths.default_logs.clone());
@@ -205,6 +222,7 @@ fn start(launch: Launch, e2e: Option<PathBuf>) -> Arc<App> {
         watch: watch::Watch::default(),
         reloaded: AtomicBool::new(false),
         failed: AtomicBool::new(false),
+        damaged,
     })
 }
 
@@ -432,6 +450,7 @@ pub fn app_info(st: &App, window: &tauri::WebviewWindow) -> Value {
         "logProblem": st.logger.problem(),
         "platform": platform,
         "windowsBuild": vytty_core::util::windows_build(),
+        "damaged": st.damaged,
         "capabilities": { "serial": true, "local": true },
         "install": st.updater.info(),
         "systemDark": window.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(true),

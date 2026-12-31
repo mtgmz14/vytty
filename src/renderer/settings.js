@@ -679,70 +679,49 @@
     }
   }
 
-  // Attach passwords in bulk. The user pastes one session per line:
-  //   host  user  password    or    host  password    or    name  password
-  // (separated by tab, comma, or 2+ spaces). Matches by host+user, then host, then name.
+  // Attach passwords in bulk (bulk.js). What will happen is shown first.
   async function bulkPasswords() {
     if (!App.vault.unlocked) {
       toast('Unlock the vault first (status bar) to store passwords', 'error');
       return;
     }
     const ta = el('textarea.input', { rows: 10, spellcheck: false, placeholder: 'web-01\tadmin\tS3cret!\n10.0.0.2, admin, hunter2\ndb-01   r00tpass', style: { fontFamily: 'var(--mono)' } });
-    const res = await modal({
-      title: 'Add passwords in bulk',
-      width: 560,
-      body: [
-        el('p.muted', { text: 'One session per line. Columns separated by Tab, comma, or two or more spaces:' }),
-        el('div.kv',
-          el('span.k', { text: 'host  user  password' }), el('span.v', { text: 'matched by host + username' }),
-          el('span.k', { text: 'host  password' }), el('span.v', { text: 'matched by host' }),
-          el('span.k', { text: 'name  password' }), el('span.v', { text: 'matched by session name' })),
-        ta,
-      ],
-      buttons: [{ label: 'Cancel', value: null }, { label: 'Apply', value: 'apply', primary: true }],
-    });
-    if (res !== 'apply' || !ta.value.trim()) return;
-
-    const sessions = App.tree.sessions;
-    const byHostUser = new Map();
-    const byHost = new Map();
-    const byName = new Map();
-    for (const s of sessions) {
-      if (s.host) {
-        byHost.set(s.host.toLowerCase(), s);
-        if (s.username) byHostUser.set(`${s.host.toLowerCase()}|${s.username.toLowerCase()}`, s);
-      }
-      byName.set(s.name.toLowerCase(), s);
-    }
-
-    let matched = 0;
-    let unmatched = 0;
-    const fails = [];
-    for (const rawLine of ta.value.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const cols = line.split(/\t|\s{2,}|\s*,\s*/).map((c) => c.trim()).filter((c, i, a) => c !== '' || i < a.length - 1);
-      if (cols.length < 2) { unmatched++; fails.push(line); continue; }
-      const password = cols[cols.length - 1];
-      let session = null;
-      if (cols.length >= 3) session = byHostUser.get(`${cols[0].toLowerCase()}|${cols[1].toLowerCase()}`) || byHost.get(cols[0].toLowerCase());
-      if (!session) session = byHost.get(cols[0].toLowerCase()) || byName.get(cols[0].toLowerCase());
-      if (!session) { unmatched++; fails.push(cols[0]); continue; }
-      try {
-        const cur = await vytty.vault.get(session.id);
-        await vytty.vault.set(session.id, { ...cur, password });
-        matched++;
-      } catch (e) { fails.push(`${cols[0]}: ${e.message}`); }
-    }
-    await App.refreshVault();
-    toast(`Set ${matched} password${matched === 1 ? '' : 's'}${unmatched ? `, ${unmatched} not matched` : ''}`, matched ? 'ok' : 'error', 4000);
-    if (fails.length) {
-      modal({
-        title: 'Some lines were not matched',
-        width: 480,
-        body: [el('p.muted', { text: 'These lines did not match any imported session (check the host or name):' }), el('pre.hl-preview', { text: fails.slice(0, 40).join('\n') + (fails.length > 40 ? `\n… (${fails.length - 40} more)` : '') })],
-        buttons: [{ label: 'OK', primary: true }],
+    for (;;) {
+      const res = await modal({
+        title: 'Add passwords in bulk',
+        width: 560,
+        body: [
+          el('p.muted', 'One session per line, columns separated by Tab, comma, or two or more spaces', help('The first separator in a line counts for the whole line. The rest of the line after the last column is the password, with any commas and spaces in it.')),
+          el('div.kv',
+            el('span.k', { text: 'host  user  password' }), el('span.v', { text: 'matched by host + username' }),
+            el('span.k', { text: 'host  password' }), el('span.v', { text: 'matched by host' }),
+            el('span.k', { text: 'name  password' }), el('span.v', { text: 'matched by session name' })),
+          ta,
+        ],
+        buttons: [{ label: 'Cancel', value: null }, { label: 'Next', value: 'next', primary: true }],
       });
+      if (res !== 'next' || !ta.value.trim()) return;
+      const { sets, problems } = VyttyBulk.match(ta.value, App.tree.sessions);
+      const ok = await modal({
+        title: `Save ${App.count(sets.length, 'password')}?`,
+        width: 560,
+        body: [
+          sets.length ? el('div.skipped', sets.slice(0, 500).map((x) => el('div', { text: `${x.session.name}  (${x.session.username ? `${x.session.username}@` : ''}${x.session.host || x.session.protocol}): ${App.count(x.password.length, 'character')}${x.said ? `, the session has no username (line: ${x.said})` : ''}` }))) : null,
+          problems.length ? el('p', { text: `Left out: ${App.count(problems.length, 'line')}` }) : null,
+          problems.length ? el('div.skipped', problems.slice(0, 200).map((x) => el('div', { text: `Line ${x.line}${x.what ? ` (${x.what})` : ''}: ${x.why}` }))) : null,
+        ],
+        buttons: [{ label: 'Back', value: 'back', left: true }, { label: 'Cancel', value: null }, sets.length ? { label: 'Save', value: 'save', primary: true } : null].filter(Boolean),
+      });
+      if (ok === 'back') continue;
+      if (ok !== 'save') return;
+      const fails = [];
+      for (const { session, password } of sets) {
+        try { await vytty.vault.set(session.id, { ...(await vytty.vault.get(session.id)), password }); } catch (e) { fails.push(`${session.name}: ${e.message}`); }
+      }
+      await App.refreshVault();
+      if (fails.length) toast(`Not saved: ${fails.slice(0, 5).join('\n')}${fails.length > 5 ? `\n(and ${fails.length - 5} more)` : ''}`, 'error', 0);
+      if (fails.length < sets.length) toast(`Saved ${App.count(sets.length - fails.length, 'password')}`, 'ok', 4000);
+      return;
     }
   }
 

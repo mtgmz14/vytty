@@ -115,16 +115,25 @@ pub fn write_atomic(file: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
+    // A name of its own: two writes at once, or two computers with one data
+    // folder, must not write into each other's file.
     let mut tmp_name = file.as_os_str().to_owned();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}{TMP}", hex::encode(random_bytes::<4>())));
     let tmp = std::path::PathBuf::from(tmp_name);
-    {
+    let write = || {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(data)?;
         let _ = f.sync_all();
-    }
-    rename_retry(&tmp, file)
+        drop(f);
+        rename_retry(&tmp, file)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
+
+/// The end of the name of a file that is being written.
+pub const TMP: &str = ".tmp";
 
 pub fn write_json(file: &Path, value: &Value) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
@@ -134,6 +143,25 @@ pub fn write_json(file: &Path, value: &Value) -> std::io::Result<()> {
 pub fn read_json(file: &Path) -> Option<Value> {
     let text = fs::read_to_string(file).ok()?;
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// What a data file holds.
+#[derive(Debug, PartialEq)]
+pub enum Loaded {
+    Missing,
+    Json(Value),
+    /// It can be read, but it is not JSON (cut off, full of zeros...).
+    Damaged,
+}
+
+/// Reads a data file. An error says that nobody knows what is in it (locked, no
+/// permission, a cloud file that is not on this computer): do not write to it.
+pub fn load_json(file: &Path) -> std::io::Result<Loaded> {
+    match retry(|| fs::read(file)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Loaded::Missing),
+        Err(e) => Err(e),
+        Ok(b) => Ok(std::str::from_utf8(&b).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).map_or(Loaded::Damaged, Loaded::Json)),
+    }
 }
 
 /// Antivirus / EDR scanners (Defender, CrowdStrike...) briefly open files that
@@ -147,11 +175,11 @@ pub fn remove_retry(file: &Path) -> std::io::Result<()> {
     retry(|| fs::remove_file(file))
 }
 
-fn retry(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+fn retry<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut i = 0u64;
     loop {
         match f() {
-            Ok(()) => return Ok(()),
+            Ok(v) => return Ok(v),
             Err(e) => {
                 let transient = e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33));
                 if i >= 12 || !transient {
@@ -205,7 +233,31 @@ mod tests {
         write_json(&f, &json!({"a": 1})).unwrap();
         write_json(&f, &json!({"a": 2})).unwrap();
         assert_eq!(read_json(&f).unwrap(), json!({"a": 2}));
-        assert!(!dir.join("x.json.tmp").exists());
+        // Many at once: every one of them works, and the file is one of them.
+        std::thread::scope(|sc| {
+            for i in 0..8 {
+                let f = &f;
+                sc.spawn(move || (0..20).for_each(|n| write_json(f, &json!({ "i": i, "text": "x".repeat(i * n * 50) })).unwrap()));
+            }
+        });
+        assert!(matches!(load_json(&f).unwrap(), Loaded::Json(v) if v.get("i").is_some()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing else left");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_damaged_and_unreadable_are_not_the_same() {
+        let dir = std::env::temp_dir().join(format!("vytty-util-{}", uid()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.json");
+        assert_eq!(load_json(&f).unwrap(), Loaded::Missing);
+        for bad in [&b""[..], b"{\"a\": [1, 2", b"\0\0\0\0", b"\xff\xfe{"] {
+            fs::write(&f, bad).unwrap();
+            assert_eq!(load_json(&f).unwrap(), Loaded::Damaged);
+        }
+        fs::write(&f, "\u{feff}{}").unwrap();
+        assert_eq!(load_json(&f).unwrap(), Loaded::Json(json!({})));
+        assert!(load_json(&dir).is_err(), "a folder in its place cannot be read");
         let _ = fs::remove_dir_all(dir);
     }
 }

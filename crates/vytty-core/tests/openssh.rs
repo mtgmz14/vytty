@@ -75,6 +75,8 @@ PubkeyAuthentication yes\nAllowTcpForwarding yes\n{sftp}LogLevel ERROR\n{extra}\
 
 struct Rec {
     events: Mutex<Vec<Event>>,
+    /// Answers to "this file exists", one after the other.
+    exists: Mutex<std::collections::VecDeque<Value>>,
     ui: OnceLock<Weak<Ui>>,
 }
 
@@ -82,12 +84,16 @@ fn manager() -> (Arc<Manager>, Arc<Rec>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("vytty-interop-{}", vytty_core::util::uid()));
     let paths = Paths::new(dir.clone());
     paths.ensure_dirs().unwrap();
-    let rec = Arc::new(Rec { events: Mutex::new(vec![]), ui: OnceLock::new() });
+    let rec = Arc::new(Rec { events: Mutex::new(vec![]), exists: Mutex::default(), ui: OnceLock::new() });
     let r2 = rec.clone();
     let ui = Ui::new(Arc::new(move |ev: Event| {
         if let Event::Prompt { req_id, kind, .. } = &ev {
             // Host key: yes. Key passphrase: the test key's.
-            let answer = if kind == "hostkey" { json!(true) } else { json!({ "value": "key-pass", "save": false }) };
+            let answer = match kind.as_str() {
+                "hostkey" => json!(true),
+                "exists" => r2.exists.lock().unwrap().pop_front().unwrap_or(Value::Null),
+                _ => json!({ "value": "key-pass", "save": false }),
+            };
             if let Some(ui) = r2.ui.get().and_then(|w| w.upgrade()) {
                 ui.reply(*req_id, answer);
             }
@@ -219,7 +225,7 @@ async fn openssh_key_shell_sftp_and_forward() {
     let remote_dir = format!("{}/vytty-sftp-{}", home.as_str().unwrap(), std::process::id());
     mgr.sftp_op("c1", "mkdir", &json!({ "path": remote_dir })).await.unwrap();
     let n = mgr.sftp_op("c1", "uploadPaths", &json!({ "locals": [local], "remoteDir": remote_dir })).await.unwrap();
-    assert_eq!(n, json!({ "files": 1, "skipped": [] }));
+    assert_eq!(n, json!({ "files": 1, "skipped": [], "kept": 0 }));
     let list = mgr.sftp_op("c1", "list", &json!({ "path": remote_dir })).await.unwrap();
     assert_eq!(list[0]["name"], json!("up.bin"));
     assert_eq!(list[0]["size"], json!(payload.len()));
@@ -471,6 +477,95 @@ async fn openssh_folder_sync() {
     assert!(log.lines().any(|l| l.contains(&tag) && l.contains("SFTP subsystem started")), "{log}");
     let _ = std::fs::remove_dir_all(dir);
     drop(srv);
+}
+
+/// Nothing is replaced without a question, whatever the server can do: with
+/// the rename that replaces, without it, and without any rename.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_sftp_asks_before_replacing() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    for denied in ["", " -P posix-rename", " -P posix-rename,rename"] {
+        let srv = start_sshd(&sshd, &format!("Subsystem sftp internal-sftp{denied}"));
+        let (mgr, rec, dir) = manager();
+        let (remote, local) = (dir.join("server"), dir.join("here"));
+        std::fs::create_dir_all(remote.join("d")).unwrap();
+        std::fs::create_dir_all(local.join("d")).unwrap();
+        let write = |p: PathBuf, t: &str| std::fs::write(p, t).unwrap();
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        write(remote.join("a.txt"), "old");
+        std::fs::set_permissions(remote.join("a.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        write(remote.join("d/x.txt"), "old x");
+        std::os::unix::fs::symlink("a.txt", remote.join("link.txt")).unwrap();
+        for (f, t) in [("a.txt", "new"), ("d/x.txt", "new x"), ("d/y.txt", "new y"), ("link.txt", "through the link")] {
+            write(local.join(f), t);
+        }
+        mgr.open("c1".into(), json!({ "session": session(srv.port, false, json!([])), "cols": 80, "rows": 24 }));
+        until("connected", || rec.status("c1").as_deref() == Some("connected") || rec.closed("c1").is_some()).await;
+        let asked = || rec.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Prompt { kind, .. } if kind == "exists")).count();
+        let answer = |a: Value| rec.exists.lock().unwrap().push_back(a);
+        let up = |names: &[&str]| {
+            let args = json!({ "locals": names.iter().map(|n| local.join(n)).collect::<Vec<_>>(), "remoteDir": remote });
+            let mgr = mgr.clone();
+            async move { mgr.sftp_op("c1", "uploadPaths", &args).await }
+        };
+
+        // No answer: nothing is sent.
+        assert_eq!(up(&["a.txt"]).await.unwrap_err().to_string(), "Cancelled");
+        answer(json!({ "choice": "skip" }));
+        let r = up(&["a.txt"]).await.unwrap();
+        assert_eq!((&r["files"], &r["kept"]), (&json!(0), &json!(1)), "{r}");
+        assert_eq!(read(remote.join("a.txt")), "old");
+        answer(json!({ "choice": "both" }));
+        up(&["a.txt"]).await.unwrap();
+        assert_eq!((read(remote.join("a.txt")), read(remote.join("a (1).txt"))), ("old".into(), "new".into()));
+
+        // For all of them: asked once, new files are not asked about.
+        let before = asked();
+        answer(json!({ "choice": "replace", "all": true }));
+        let r = up(&["a.txt", "d"]).await.unwrap();
+        assert_eq!((&r["files"], asked() - before), (&json!(3), 1), "{denied}: {r}");
+        assert_eq!((read(remote.join("a.txt")), read(remote.join("d/x.txt")), read(remote.join("d/y.txt"))), ("new".into(), "new x".into(), "new y".into()));
+        assert_eq!(std::fs::metadata(remote.join("a.txt")).unwrap().permissions().mode() & 0o777, 0o640, "{denied}: the mode stays");
+        answer(json!({ "choice": "replace" }));
+        up(&["link.txt"]).await.unwrap();
+        assert!(std::fs::symlink_metadata(remote.join("link.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(read(remote.join("a.txt")), "through the link");
+
+        // A folder that takes no new files, but the file in it can be written.
+        std::fs::set_permissions(remote.join("d"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        write(local.join("d/x.txt"), "in place");
+        answer(json!({ "choice": "replace" }));
+        let args = json!({ "locals": [local.join("d/x.txt")], "remoteDir": remote.join("d") });
+        mgr.sftp_op("c1", "uploadPaths", &args).await.unwrap();
+        assert_eq!(read(remote.join("d/x.txt")), "in place");
+        std::fs::set_permissions(remote.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The same on the way here.
+        let args_down = json!({ "items": [{ "path": remote.join("a.txt"), "isDir": false }], "localDir": local });
+        answer(json!({ "choice": "skip" }));
+        assert_eq!(mgr.sftp_op("c1", "downloadPaths", &args_down).await.unwrap()["kept"], json!(1));
+        assert_eq!(read(local.join("a.txt")), "new");
+        answer(json!({ "choice": "both" }));
+        mgr.sftp_op("c1", "downloadPaths", &args_down).await.unwrap();
+        assert_eq!((read(local.join("a.txt")), read(local.join("a (1).txt"))), ("new".into(), "through the link".into()));
+
+        // An empty file of a drag to the desktop is filled without a question.
+        write(local.join("a.txt"), "");
+        let mut args = args_down.clone();
+        args["placeholders"] = json!(true);
+        assert_eq!(mgr.sftp_op("c1", "downloadPaths", &args).await.unwrap()["files"], json!(1));
+        assert_eq!(read(local.join("a.txt")), "through the link");
+
+        let left: Vec<_> = std::fs::read_dir(&remote).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.contains(".vytty-part")).collect();
+        assert!(left.is_empty(), "{denied}: {left:?}");
+        mgr.close("c1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Folders with everything a server may have in them: nothing leaves the

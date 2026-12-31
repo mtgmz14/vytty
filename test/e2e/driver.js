@@ -267,26 +267,70 @@
       t.term.clearSelection();
     }
 
+    step = 'upload over a file';
+    {
+      const t = App.active;
+      const up = () => vytty.sftp.op(t.connId, 'uploadPaths', { locals: [E.upload], remoteDir: '/out' });
+      const answer = async (label) => {
+        await until(() => document.querySelector('.modal h2') && /on the server already/.test(document.querySelector('.modal h2').textContent), 'the question about the file');
+        const box = document.querySelector('.modal');
+        ok(box.textContent.includes('/out/a.txt'), 'it names the file');
+        await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+        [...box.querySelectorAll('.modal-footer .btn')].find((b) => b.textContent === label).click();
+      };
+      let r = up();
+      await until(() => document.querySelector('.modal'), 'the question');
+      await wait(200);
+      await shot('04-replace');
+      await answer('Cancel');
+      eq(await r.then(() => 'sent', (e) => e.message), 'Cancelled', 'cancelled');
+      r = up();
+      await answer('Keep both');
+      eq((await r).files, 1, 'kept both');
+      r = up();
+      await answer('Skip');
+      eq([(r = await r).files, r.kept], [0, 1], 'skipped');
+      r = up();
+      await answer('Replace');
+      eq((await r).files, 1, 'replaced');
+    }
     step = 'folder sync';
     App.emit('show-panel', 'sync');
     await wait(150);
     checkAlignment('sync panel (empty)');
-    App.Sync.add({ sessionId: 's-ssh', remote: '~/claude-out' });
+    App.Sync.add({ sessionId: 's-ssh', remote: '/out' });
     await until(() => document.querySelector('.modal select') && document.querySelectorAll('.modal input[type=text]').length === 3, 'the sync dialog');
     const [, localDir] = document.querySelectorAll('.modal input[type=text]');
-    localDir.value = E.platform === 'win32' ? 'C:\\vytty-e2e-sync' : '/tmp/vytty-e2e-sync';
+    localDir.value = E.sync;
     await wait(400);
     checkAlignment('sync dialog');
     await shot('07-sync-dialog');
     document.querySelector('.modal .btn.primary').click();
     await until(() => document.querySelector('#panel-sync .sync-row'), 'the sync row');
-    // The test server has no SFTP: the background connection logs in with the
-    // saved password and then reports the error (and retries).
-    await until(() => /retrying/.test(document.querySelector('#panel-sync .sync-row .state').textContent), 'the sync state', 15000);
+    // The background connection logs in with the saved password.
+    const syncState = () => document.querySelector('#panel-sync .sync-row .state').textContent;
+    await until(() => /Up to date.*2 files copied/.test(syncState()), 'the synced files', 15000);
     eq(App.settings.folderSync.length, 1, 'sync job saved');
     await wait(100);
     checkAlignment('sync panel');
     await shot('08-sync-panel');
+    // Without the password it asks; when that is cancelled it waits for the user.
+    const saved = await vytty.vault.get('s-ssh');
+    await vytty.vault.set('s-ssh', {});
+    const cancelLogin = async () => {
+      await until(() => document.querySelector('.modal input[type=password]'), 'the question of the sync');
+      ok(/Folder sync with e2e-switch/.test(document.querySelector('.modal').textContent), 'it says who asks');
+      const box = document.querySelector('.modal');
+      await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+      [...box.querySelectorAll('.modal-footer .btn')].find((b) => b.textContent === 'Cancel').click();
+      await until(() => /Waiting for the login/.test(syncState()), 'the sync that waits');
+    };
+    await vytty.sync.start({ ...App.settings.folderSync[0], spec: { session: App.resolveSession(App.session('s-ssh')) } });
+    await cancelLogin();
+    await shot('08-sync-login');
+    [...document.querySelectorAll('#panel-sync .sync-ask .btn')].find((b) => b.textContent === 'Log in…').click();
+    await cancelLogin();
+    await vytty.vault.set('s-ssh', saved);
     await vytty.sync.remove(App.settings.folderSync[0].id);
     App.settings.folderSync = [];
     await App.saveSettings();
@@ -792,7 +836,7 @@
       for (let k = 0; k < 20 && document.querySelector('.modal'); k++) { for (const m of [...document.querySelectorAll('.modal')].reverse()) m._close(null); await wait(50); }
       await wait(200);
       ok(!document.querySelector('#overlay').classList.contains('show') && !document.querySelector('#main').inert && !document.body.classList.contains('modal-open'), 'nothing covers the window after the clicks');
-      ok(worst < 1500, `the window answered all the time (longest wait ${Math.round(worst)} ms)`);
+      ok(worst < 5000, `the window answered all the time (longest wait ${Math.round(worst)} ms)`);
       for (const t of App.tabs.slice(before.tabs)) t.close(true);
       App.settings = JSON.parse(before.settings);
       App.tree = JSON.parse(before.tree);

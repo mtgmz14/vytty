@@ -273,10 +273,12 @@
     return false;
   }
 
+  const files = (r) => `${App.count(r.files, 'file')}${r.kept ? ` (${r.kept} skipped)` : ''}`;
+
   async function saveTo(t, items) {
     try {
       const r = await vytty.sftp.downloadTo(t.connId, items);
-      if (r && complete(r, 'Download')) toast(`Downloaded ${r.files} file${r.files === 1 ? '' : 's'} to ${r.dir}`, 'ok');
+      if (r && complete(r, 'Download')) toast(`Downloaded ${files(r)} to ${r.dir}`, 'ok');
     } catch (err) { failed('Download failed', err); }
     App.setTransfer(null);
   }
@@ -302,7 +304,7 @@
     }
     try {
       const r = await vytty.sftp.op(t.connId, 'uploadPaths', { locals, remoteDir: target });
-      if (complete(r, 'Upload')) toast(`Uploaded ${r.files} file${r.files === 1 ? '' : 's'} → ${show(target)}`, 'ok');
+      if (complete(r, 'Upload')) toast(`Uploaded ${files(r)} → ${show(target)}`, 'ok');
     } catch (err) { failed('Upload failed', err); }
     App.setTransfer(null);
     changed(t, target);

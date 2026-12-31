@@ -11,7 +11,7 @@
 //!
 //! Local files are never lost. Vytty remembers what it downloaded (size and
 //! time, in sync/<job>.json in the data folder); a local file that is not that
-//! - changed here, or never downloaded - and has other content is kept as
+//! (changed here, or never downloaded) and has other content is kept as
 //! "name (local <time>).ext" before the server version replaces it. When it
 //! cannot be kept (a program holds it open), it stays and the server version
 //! waits. Deletions are mirrored only when asked to, only for files that are
@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -494,6 +495,18 @@ async fn apply(sftp: &SftpSession, job: &Job, root: &str, now: &Listing, record:
     pass
 }
 
+/// The user did not answer what the login needs.
+#[derive(Debug)]
+struct NotLoggedIn;
+
+impl std::fmt::Display for NotLoggedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for the login")
+    }
+}
+
+impl std::error::Error for NotLoggedIn {}
+
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -583,6 +596,12 @@ impl Manager {
             self.close(&format!("sync:{}", job.id));
             let msg = match res {
                 Ok(()) => "Connection closed".to_string(),
+                // Asking again and again helps nobody: the user logs in when they want to.
+                Err(e) if e.is::<NotLoggedIn>() => {
+                    self.logger.event(&format!("sync job {}", job.id), crate::logger::Level::Warn, &format!("Folder sync of {} waits: {e}", job.remote));
+                    self.sync_emit(&job.id, json!({ "state": "login", "message": e.to_string(), "files": total, "last": last }));
+                    return;
+                }
                 Err(e) => super::ssh::error_text(&e),
             };
             if started.elapsed() > Duration::from_secs(120) {
@@ -604,16 +623,16 @@ impl Manager {
         spec["headless"] = json!(true);
         spec["logEnabled"] = json!(false);
         self.open(cid.clone(), spec);
-        let conn = loop {
-            let c = self.get(&cid).ok_or_else(|| anyhow!("Could not connect"))?;
-            if c.is_closed() {
-                bail!("Could not connect");
-            }
-            if c.ssh.lock().unwrap().is_some() {
-                break c;
+        let conn = self.get(&cid).ok_or_else(|| anyhow!("Could not connect"))?;
+        while conn.ssh.lock().unwrap().is_none() {
+            if conn.is_closed() {
+                if conn.unanswered.load(Ordering::SeqCst) {
+                    return Err(NotLoggedIn.into());
+                }
+                bail!("{}", conn.failed.lock().unwrap().clone().unwrap_or_else(|| "Could not connect".into()));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
-        };
+        }
         let sftp = sftp::session(&conn).await?;
         let mut root = job.remote.clone();
         if root == "~" || root.starts_with("~/") {
