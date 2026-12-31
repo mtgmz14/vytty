@@ -20,7 +20,7 @@
     return out;
   }
 
-  // Only accept complete palettes. Colours also appear in the HTML previews.
+  // Only complete palettes, and only colours in them: they become styles.
   function customTheme(c) {
     if (!record(c) || !string(c.name) || !c.name || !bool(c.dark)) return null;
     const theme = { name: c.name, dark: c.dark, ui: {}, term: {} };
@@ -101,5 +101,5 @@
     return next;
   }
 
-  window.VyttySettings = { groups, merge };
+  window.VyttySettings = { groups, merge, theme: customTheme };
 })();

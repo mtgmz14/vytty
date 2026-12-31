@@ -48,22 +48,21 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
     let mut writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
     let master = Arc::new(Mutex::new(pair.master));
 
-    let out = conn.out.clone();
+    let from = conn.clone();
     let (read_done_tx, read_done) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new().name("vytty-pty-read".into()).spawn(move || {
         let mut buf = vec![0u8; 32 * 1024];
-        loop {
+        while !from.is_closed() {
+            from.flow.ready_blocking();
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let _ = out.send(Out::Data(buf[..n].to_vec()));
-                }
+                Ok(n) => from.output(buf[..n].to_vec()),
             }
         }
         let _ = read_done_tx.send(());
     })?;
 
-    let out = conn.out.clone();
+    let ended = conn.clone();
     std::thread::Builder::new().name("vytty-pty-wait".into()).spawn(move || {
         let reason = match child.wait() {
             Ok(st) => match st.signal() {
@@ -72,9 +71,17 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
             },
             Err(e) => format!("Process exited with code -1 ({e})"),
         };
-        // Let the last output arrive before the tab says the process ended.
-        let _ = read_done.recv_timeout(Duration::from_millis(500));
-        let _ = out.send(Out::End(reason));
+        // Let the last output arrive before the tab says the process ended
+        // (Windows never reports the end of the output, only silence).
+        let mut seen = ended.flow.total();
+        while read_done.recv_timeout(Duration::from_millis(500)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) && !ended.is_closed() {
+            let now = ended.flow.total();
+            if now == seen && !ended.flow.is_full() {
+                break;
+            }
+            seen = now;
+        }
+        let _ = ended.out.send(Out::End(reason));
     })?;
 
     let _ = conn.out.send(Out::Status("connected", describe(sess)));

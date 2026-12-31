@@ -69,11 +69,12 @@
   function placeFind() {
     const bar = $('#findbar');
     const w = S.dir && App.active && App.active.wrap;
-    if (!w) { bar.style.top = ''; bar.style.right = ''; return; }
+    if (!w) { bar.style.top = ''; bar.style.right = ''; bar.style.maxWidth = ''; return; }
     const ws = $('#workspace').getBoundingClientRect();
     const r = w.getBoundingClientRect();
     bar.style.top = `${Math.round(r.top - ws.top + 8)}px`;
     bar.style.right = `${Math.round(ws.right - r.right + 18)}px`;
+    bar.style.maxWidth = `${Math.round(r.width - 28)}px`;
   }
 
   // ------------------------------------------------------ pane changes

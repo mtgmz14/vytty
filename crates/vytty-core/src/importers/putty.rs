@@ -4,11 +4,11 @@
 //! Regedit writes UTF-16 ("Windows Registry Editor Version 5.00") or ANSI
 //! ("REGEDIT4"). Session names are URL-encoded (%20 = space). PuTTY never
 //! stores passwords, so there are none to import.
-use super::common::{decode_text, split_user_host, TreeBuilder};
+use super::common::{decode_ansi, decode_text, split_user_host, TreeBuilder};
 use crate::util::{jnum, Obj};
 use anyhow::{bail, Result};
 use regex::Regex;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -40,7 +40,7 @@ pub struct RegKey {
 
 static SESSION_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\\(?:SimonTatham\\PuTTY|9bis\.com\\KiTTY|[^\\]+)\\Sessions\\(.+)$").unwrap());
-static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[(-?)([^\]]+)\]\s*$").unwrap());
+static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[(-?)(.+)\]\s*$").unwrap());
 static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\s*"((?:[^"\\]|\\.)*)"\s*=\s*(.*)$"#).unwrap());
 static UNQUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\\(["\\])"#).unwrap());
 static REG_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(Windows Registry Editor|REGEDIT4)").unwrap());
@@ -78,7 +78,7 @@ pub fn parse_reg(text: &str) -> Vec<RegKey> {
         let raw = v[2].trim();
         if let Some(q) = raw.strip_prefix('"') {
             keys[k].values.insert(name, RegVal::Str(unquote(q.strip_suffix('"').unwrap_or(q))));
-        } else if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("dword:") {
+        } else if raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("dword:")) {
             if let Ok(n) = i64::from_str_radix(raw[6..].trim(), 16) {
                 keys[k].values.insert(name, RegVal::Num(n));
             }
@@ -87,8 +87,29 @@ pub fn parse_reg(text: &str) -> Vec<RegKey> {
     keys
 }
 
-fn decode_uri_component(s: &str) -> String {
-    percent_encoding::percent_decode_str(s).decode_utf8().map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
+/// PuTTY writes the bytes of the system's code page, others UTF-8.
+fn decode_name(s: &str) -> String {
+    let bytes: Vec<u8> = percent_encoding::percent_decode_str(s).collect();
+    String::from_utf8(bytes).unwrap_or_else(|e| decode_ansi(e.as_bytes()))
+}
+
+/// "L8080=host:80,4D1080=,R81=localhost:81": the forwards, and how many are left out.
+fn forwards_of(text: &str, for_all: bool) -> (Vec<Value>, usize) {
+    static ONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[46]?([LDR])(?:([^=]*):)?([0-9]{1,5})(?:=(?:(.*):([0-9]{1,5}))?)?$").unwrap());
+    let mut out = vec![];
+    let mut left = 0;
+    for f in text.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+        let Some(c) = ONE.captures(f) else { left += 1; continue };
+        let of = |i: usize| c.get(i).map(|m| m.as_str().trim_matches(['[', ']'])).unwrap_or_default();
+        let port = |i: usize| of(i).parse::<u64>().ok().filter(|p| (1..=65535).contains(p));
+        let listen = match of(2) { "" if for_all => "0.0.0.0", "" => "127.0.0.1", h => h };
+        match (&c[1], port(3), port(5)) {
+            ("L", Some(lp), Some(dp)) if !of(4).is_empty() => out.push(json!({ "type": "L", "listenHost": listen, "listenPort": lp, "destHost": of(4), "destPort": dp })),
+            ("D", Some(lp), _) => out.push(json!({ "type": "D", "listenHost": listen, "listenPort": lp })),
+            _ => left += 1,
+        }
+    }
+    (out, left)
 }
 
 const PARITY: [&str; 5] = ["none", "odd", "even", "mark", "space"];
@@ -107,7 +128,7 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
         if raw_name.contains('\\') {
             continue;
         }
-        let name = decode_uri_component(raw_name);
+        let name = decode_name(raw_name);
         if name.eq_ignore_ascii_case("Default Settings") {
             continue;
         }
@@ -149,6 +170,18 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
             }
             if proto == "telnet" {
                 s.insert("autoLogin".into(), json!(true));
+            } else {
+                let (forwards, left) = forwards_of(&text_of("PortForwardings"), num_of("LocalPortAcceptAll") != 0.0);
+                if !forwards.is_empty() {
+                    s.insert("forwards".into(), Value::Array(forwards));
+                }
+                if left > 0 {
+                    tree.notes.push(format!("{name}: a remote or unreadable port forward left out"));
+                }
+                let command = text_of("RemoteCommand");
+                if !command.trim().is_empty() {
+                    s.insert("startupCommands".into(), json!(command.trim()));
+                }
             }
             if !text_of("ProxyHost").is_empty() && num_of("ProxyMethod") > 0.0 {
                 s.insert("notes".into(), json!(format!("Proxy in PuTTY: {}:{}", text_of("ProxyHost"), text_of("ProxyPort"))));
@@ -189,4 +222,39 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
         }
     }
     Ok(tree.result())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn import(body: &str) -> Obj {
+        parse(format!("Windows Registry Editor Version 5.00\r\n\r\n{body}").as_bytes()).unwrap()
+    }
+    const KEY: &str = r"HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions";
+
+    #[test]
+    fn a_bracket_in_a_name_and_text_that_is_not_ascii() {
+        let r = import(&format!(
+            "[{KEY}\\web[prod]]\r\n\"HostName\"=\"10.0.0.8\"\r\n\"UserName\"=\"web\"\r\n\"Odd\"=ąąą\r\n[{KEY}\\core%20sw01]\r\n\"HostName\"=\"10.0.0.1\"\r\n[{KEY}\\za%C5%BC%C3%B3%C5%82%C4%87]\r\n\"HostName\"=\"10.0.0.2\"\r\n[-{KEY}\\gone]\r\n\"HostName\"=\"10.0.0.9\"\r\n"
+        ));
+        let all: Vec<[Value; 3]> = r["sessions"].as_array().unwrap().iter().map(|s| ["name", "host", "username"].map(|k| s[k].clone())).collect();
+        assert_eq!(all, [[json!("web[prod]"), json!("10.0.0.8"), json!("web")], [json!("core sw01"), json!("10.0.0.1"), json!("")], [json!("zażółć"), json!("10.0.0.2"), json!("")]]);
+    }
+
+    #[test]
+    fn forwards_and_the_command() {
+        let r = import(&format!("[{KEY}\\a]\r\n\"HostName\"=\"h\"\r\n\"PortForwardings\"=\"L8080=web:80,4D1080=,L[::1]:5432=[2001:db8::1]:5432,R81=localhost:81\"\r\n\"RemoteCommand\"=\"tmux attach\"\r\n"));
+        let s = &r["sessions"][0];
+        assert_eq!(s["startupCommands"], json!("tmux attach"));
+        assert_eq!(
+            s["forwards"],
+            json!([
+                { "type": "L", "listenHost": "127.0.0.1", "listenPort": 8080, "destHost": "web", "destPort": 80 },
+                { "type": "D", "listenHost": "127.0.0.1", "listenPort": 1080 },
+                { "type": "L", "listenHost": "::1", "listenPort": 5432, "destHost": "2001:db8::1", "destPort": 5432 }
+            ])
+        );
+        assert_eq!(r["warnings"], json!(["a: a remote or unreadable port forward left out"]));
+    }
 }

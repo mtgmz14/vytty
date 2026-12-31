@@ -95,6 +95,15 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
         "software" => serialport::FlowControl::Software,
         _ => serialport::FlowControl::None,
     };
+    // Saved by an older version or imported: no driver-independent way to set them.
+    let parity_name = s(sess.get("parity"));
+    if matches!(parity_name.as_str(), "mark" | "space") {
+        conn.ev.warn(format!("{} parity is not supported - opening the port without parity", if parity_name == "mark" { "Mark" } else { "Space" }));
+    }
+    let stop_bits = n("stopBits", 1.0);
+    if stop_bits > 1.0 && stop_bits < 2.0 {
+        conn.ev.warn("1.5 stop bits are not supported - opening the port with 2");
+    }
     let baud = n("baudRate", 9600.0) as u32;
     conn.ev.info(format!("Opening {path}: {}", describe_settings(baud, data_bits, parity, stop, flow)));
     let open_path = path.clone();
@@ -121,24 +130,23 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
     let flag = stop_flag.clone();
     conn.on_close(Box::new(move || flag.store(true, Ordering::SeqCst)));
 
-    let out = conn.out.clone();
+    let from = conn.clone();
     let ev = conn.ev.clone();
     let flag = stop_flag.clone();
     let read_path = path.clone();
     std::thread::Builder::new().name("vytty-serial-read".into()).spawn(move || {
         let mut buf = vec![0u8; 8192];
         while !flag.load(Ordering::SeqCst) {
+            from.flow.ready_blocking();
             match reader.read(&mut buf) {
                 Ok(0) => {}
-                Ok(n) => {
-                    let _ = out.send(Out::Data(buf[..n].to_vec()));
-                }
+                Ok(n) => from.output(buf[..n].to_vec()),
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     if !flag.load(Ordering::SeqCst) {
                         ev.warn(format!("Reading {read_path} failed: {e} - was the adapter unplugged?"));
-                        let _ = out.send(Out::End(format!("Serial port closed ({e})")));
+                        let _ = from.out.send(Out::End(format!("Serial port closed ({e})")));
                     }
                     break;
                 }
@@ -157,13 +165,21 @@ pub async fn run(_mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceive
         }
     });
     let flag = stop_flag.clone();
+    let ev = conn.ev.clone();
     tokio::task::spawn_blocking(move || {
+        let mut failing = false;
         while let Some(c) = cmds.blocking_recv() {
             if flag.load(Ordering::SeqCst) {
                 break;
             }
             if let Cmd::Write(b) = c {
-                let _ = writer.write_all(&b).and_then(|_| writer.flush());
+                let r = writer.write_all(&b).and_then(|_| writer.flush());
+                match r {
+                    // Once per outage, not once per key.
+                    Err(e) if !std::mem::replace(&mut failing, true) => ev.warn(format!("Writing to {path} failed: {e}")),
+                    Err(_) => {}
+                    Ok(()) => failing = false,
+                }
             }
         }
     })

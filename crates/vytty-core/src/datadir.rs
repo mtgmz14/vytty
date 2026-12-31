@@ -13,21 +13,31 @@
 //! in the per-user data folder; the first start of a newer version moves it.
 //!
 //! A move is a rename when possible (same drive, nothing at the target yet),
-//! otherwise a copy that is compared file by file (count and sizes) before the
+//! otherwise a copy that is on the disk and compared file by file before the
 //! old folder is deleted. If anything fails the old folder stays in use, so no
-//! data is lost, and the window says so once.
+//! data is lost, and the window says so once. A folder that is not there (a
+//! drive or a share that is not connected) stays the chosen one.
 use crate::paths::{DataSource, Launch, UserDirs};
 use crate::util::{read_json, write_json};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub const DEFAULT_NAME: &str = "Vytty";
 const POINTER: &str = "location.json";
 /// In a folder that a copy is filling: the folder the copy comes from. A folder
 /// with it does not count as holding data (the copy has not finished).
 const MOVING: &str = ".vytty-moving";
+/// The end of the name of a file that is being copied.
+const PART: &str = ".vytty-part";
+/// The web view's profile of 0.19 and older: caches, not worth copying.
+const OLD_PROFILE: &str = ".webview";
+/// Longest path of a data folder: with the names in it, it stays below the 260
+/// characters many Windows programs can open.
+const MAX_PATH: usize = 180;
 /// What makes a folder a Vytty data folder.
 const DATA_FILES: [&str; 3] = ["settings.json", "sessions.json", "vault.json"];
 
@@ -44,6 +54,15 @@ pub struct Location {
     pub dir: PathBuf,
     pub source: DataSource,
     pub notice: Option<Notice>,
+    /// The chosen folder, which is not there now: `dir` stands in for it
+    /// during this run.
+    pub missing: Option<PathBuf>,
+}
+
+impl Location {
+    fn new(dir: PathBuf, source: DataSource, notice: Option<Notice>) -> Location {
+        Location { dir, source, notice, missing: None }
+    }
 }
 
 /// The pointer file: a chosen data folder, and a folder to move there at the
@@ -132,7 +151,7 @@ pub fn fixed_reason(source: DataSource) -> Option<&'static str> {
 /// anything opens a file in the data folder (the web view's profile is in it).
 pub fn resolve(launch: &Launch, dirs: &UserDirs, dev_dir: &Path) -> Location {
     if let Some((dir, source)) = launch.fixed_data_dir(dev_dir) {
-        return Location { dir, source, notice: None };
+        return Location::new(dir, source, None);
     }
     let default = default_dir(launch, dirs);
     let pointer = read_pointer(dirs);
@@ -140,20 +159,30 @@ pub fn resolve(launch: &Launch, dirs: &UserDirs, dev_dir: &Path) -> Location {
         return finish_move(dirs, &default, from, pointer.data_dir.as_deref().unwrap_or(&default));
     }
     if let Some(dir) = pointer.data_dir {
-        return Location { dir, source: DataSource::Chosen, notice: None };
+        return if dir.is_dir() { Location::new(dir, DataSource::Chosen, None) } else { stand_in(dir, default) };
     }
     if !has_data(&default) {
         if let Some(old) = legacy_dirs(launch, dirs).into_iter().find(|d| !same_path(d, &default) && has_data(d)) {
             return migrate(dirs, &old, &default);
         }
     }
-    Location { dir: default, source: DataSource::Default, notice: None }
+    Location::new(default, DataSource::Default, None)
+}
+
+/// The chosen folder is not there: the default one for this run, and the choice
+/// stays as it is.
+fn stand_in(missing: PathBuf, default: PathBuf) -> Location {
+    let text = format!("The data folder {} is not available. Vytty uses {} until it is.", missing.display(), default.display());
+    Location { dir: default, source: DataSource::Default, notice: Some(Notice { ok: false, text }), missing: Some(missing) }
 }
 
 fn moved_notice(to: &Path, moved: &Moved) -> Notice {
     let mut text = format!("Data folder moved to {}", to.display());
-    if let Moved::Copied { old_left: true, .. } = moved {
-        text.push_str(" (the old folder could not be removed completely)");
+    if let Moved::Copied { left, .. } = moved {
+        if !left.is_empty() {
+            let more = if left.len() > 4 { format!(" and {} more", left.len() - 4) } else { String::new() };
+            text.push_str(&format!(". Could not be deleted in the old folder: {}{more}", left[..left.len().min(4)].join(", ")));
+        }
     }
     Notice { ok: true, text }
 }
@@ -167,13 +196,13 @@ fn migrate(dirs: &UserDirs, old: &Path, new: &Path) -> Location {
     match move_dir(old, new) {
         Ok(moved) => {
             retarget_settings(new, old);
-            Location { dir: new.to_path_buf(), notice: Some(moved_notice(new, &moved)), source: DataSource::Default }
+            Location::new(new.to_path_buf(), DataSource::Default, Some(moved_notice(new, &moved)))
         }
         Err(e) => {
             // Stay with the old folder, also at the next starts (instead of
             // trying again each time); it can still be moved in the settings.
             let _ = write_pointer(dirs, &Pointer { data_dir: Some(old.to_path_buf()), move_from: None });
-            Location { dir: old.to_path_buf(), notice: Some(failed_notice(old, new, &e)), source: DataSource::Chosen }
+            Location::new(old.to_path_buf(), DataSource::Chosen, Some(failed_notice(old, new, &e)))
         }
     }
 }
@@ -182,11 +211,16 @@ fn migrate(dirs: &UserDirs, old: &Path, new: &Path) -> Location {
 fn finish_move(dirs: &UserDirs, default: &Path, from: &Path, to: &Path) -> Location {
     let keep = |dir: &Path| Pointer { data_dir: (!same_path(dir, default)).then(|| dir.to_path_buf()), move_from: None };
     let source = |dir: &Path| if same_path(dir, default) { DataSource::Default } else { DataSource::Chosen };
-    // Nothing (left) to move: done at a start that ended before it could
-    // note that, or the old folder is gone. Data at the target is used as it is.
-    if same_path(from, to) || !from.is_dir() || has_data(to) {
+    // Nothing left to move: done at a start that ended before it could note
+    // that. Data at the target is used as it is.
+    if same_path(from, to) || has_data(to) {
         let _ = write_pointer(dirs, &keep(to));
-        return Location { dir: to.to_path_buf(), source: source(to), notice: None };
+        return Location::new(to.to_path_buf(), source(to), None);
+    }
+    // Not connected, it seems: the data is still there, so it stays the folder.
+    if !from.is_dir() {
+        let _ = write_pointer(dirs, &Pointer { data_dir: Some(from.to_path_buf()), move_from: None });
+        return stand_in(from.to_path_buf(), default.to_path_buf());
     }
     match move_dir(from, to) {
         Ok(moved) => {
@@ -194,11 +228,11 @@ fn finish_move(dirs: &UserDirs, default: &Path, from: &Path, to: &Path) -> Locat
             // Should this fail, the next start finds the old folder gone and
             // tries again.
             let _ = write_pointer(dirs, &keep(to));
-            Location { dir: to.to_path_buf(), source: source(to), notice: Some(moved_notice(to, &moved)) }
+            Location::new(to.to_path_buf(), source(to), Some(moved_notice(to, &moved)))
         }
         Err(e) => {
             let _ = write_pointer(dirs, &keep(from));
-            Location { dir: from.to_path_buf(), source: source(from), notice: Some(failed_notice(from, to, &e)) }
+            Location::new(from.to_path_buf(), source(from), Some(failed_notice(from, to, &e)))
         }
     }
 }
@@ -216,10 +250,19 @@ fn retarget_settings(new: &Path, old: &Path) {
     let _ = write_json(&file, &v);
 }
 
+/// A folder the settings may switch to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub dir: PathBuf,
+    /// It holds the data of Vytty already: it would be used, not moved to.
+    pub existing: bool,
+}
+
 /// Settings -> About -> Change...: the folder `name` in `location`, if the
-/// data folder can move there. It must not exist or be empty, must not be
-/// inside the current folder, and must be writable.
-pub fn check_target(current: &Path, location: &str, name: &str) -> Result<PathBuf> {
+/// data folder can move there. It must not exist, be empty or hold Vytty's
+/// data, must not be inside the current folder, and must be writable.
+pub fn check_target(at: &Location, location: &str, name: &str) -> Result<Target> {
+    let current = &at.dir;
     let (location, name) = (location.trim(), name.trim());
     if location.is_empty() {
         bail!("Choose a location");
@@ -233,7 +276,15 @@ pub fn check_target(current: &Path, location: &str, name: &str) -> Result<PathBu
     }
     check_name(name)?;
     let target = loc.join(name);
+    let length = target.to_string_lossy().encode_utf16().count();
+    if length > MAX_PATH {
+        bail!("This path is too long: {length} characters, at most {MAX_PATH} work everywhere");
+    }
+    // The folder that stands in for a missing one can become the chosen one.
     if same_path(&target, current) {
+        if at.missing.is_some() {
+            return Ok(Target { dir: target, existing: true });
+        }
         bail!("That is the current data folder");
     }
     if is_inside(&target, current) {
@@ -242,7 +293,8 @@ pub fn check_target(current: &Path, location: &str, name: &str) -> Result<PathBu
     if target.exists() && !target.is_dir() {
         bail!("{} is a file", target.display());
     }
-    if is_empty_dir(&target) == Some(false) {
+    let existing = has_data(&target);
+    if !existing && is_empty_dir(&target) == Some(false) {
         bail!("{} is not empty", target.display());
     }
     // Writable: create the folder and a file in it, then remove both again.
@@ -257,7 +309,7 @@ pub fn check_target(current: &Path, location: &str, name: &str) -> Result<PathBu
     if !writable {
         bail!("No write access to {}", target.display());
     }
-    Ok(target)
+    Ok(Target { dir: target, existing })
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -284,6 +336,14 @@ pub fn request_move(launch: &Launch, dirs: &UserDirs, current: &Path, target: &P
     Ok(before)
 }
 
+/// Uses a folder that has data already, from the next start on. Returns the
+/// pointer as it was.
+pub fn use_existing(launch: &Launch, dirs: &UserDirs, target: &Path) -> Result<Pointer> {
+    let before = read_pointer(dirs);
+    write_pointer(dirs, &Pointer { data_dir: (!same_path(target, &default_dir(launch, dirs))).then(|| target.to_path_buf()), move_from: None })?;
+    Ok(before)
+}
+
 /// For the window (Settings -> About).
 pub fn ui_info(loc: &Location, launch: &Launch, dirs: &UserDirs) -> Value {
     let parts = |p: &Path| {
@@ -307,8 +367,8 @@ pub fn ui_info(loc: &Location, launch: &Launch, dirs: &UserDirs) -> Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Moved {
     Renamed,
-    /// Copied and checked; `old_left`: the old folder could not be removed completely.
-    Copied { files: u64, bytes: u64, old_left: bool },
+    /// Copied and checked; `left`: files that could not be deleted in the old folder.
+    Copied { files: u64, bytes: u64, left: Vec<String> },
 }
 
 /// Moves a folder; into `to` when that exists already. Never overwrites a
@@ -334,8 +394,30 @@ pub fn move_dir(from: &Path, to: &Path) -> Result<Moved> {
         }
     }
     let (files, bytes) = copy_verified(from, to)?;
-    let old_left = fs::remove_dir_all(from).is_err() && from.exists();
-    Ok(Moved::Copied { files, bytes, old_left })
+    Ok(Moved::Copied { files, bytes, left: remove_old(from) })
+}
+
+/// Deletes the old folder, passwords and sessions first. A file another program
+/// has open stays, and only that one. Returns what stayed.
+fn remove_old(from: &Path) -> Vec<String> {
+    let _ = fs::remove_dir_all(from.join(OLD_PROFILE));
+    let mut dirs = vec![PathBuf::new()];
+    let mut files: Vec<PathBuf> = vec![];
+    let mut i = 0;
+    while i < dirs.len() {
+        let rel = dirs[i].clone();
+        for e in fs::read_dir(from.join(&rel)).into_iter().flatten().flatten() {
+            let r = rel.join(e.file_name());
+            if e.file_type().is_ok_and(|t| t.is_dir()) { dirs.push(r) } else { files.push(r) }
+        }
+        i += 1;
+    }
+    files.sort_by_key(|f| (f.components().count(), f.extension().is_none_or(|x| x != "json")));
+    let left = files.into_iter().filter(|f| crate::util::remove_retry(&from.join(f)).is_err()).map(|f| f.to_string_lossy().replace('\\', "/")).collect();
+    for d in dirs.iter().rev() {
+        let _ = fs::remove_dir(from.join(d));
+    }
+    left
 }
 
 /// Windows does not rename a folder with open files in it, and the web view's
@@ -354,24 +436,29 @@ fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Copies the content of `from` into `to` and checks that every file arrived
-/// (count and sizes). On failure, removes what it copied. Files in `to` are
-/// never overwritten, except those of an earlier copy from the same folder
-/// that was cut short (a power cut, say).
+/// Copies the content of `from` into `to` and checks that every file arrived.
+/// On failure, removes what it copied. Files in `to` are never overwritten,
+/// except those of an earlier copy from the same folder that was cut short (a
+/// power cut, say) and that nobody has written since.
 pub fn copy_verified(from: &Path, to: &Path) -> Result<(u64, u64)> {
     let existed = to.exists();
     fs::create_dir_all(to).map_err(|e| anyhow!("{}: {e}", to.display()))?;
     let marker = to.join(MOVING);
-    let resumed = match fs::read_to_string(&marker) {
-        Ok(prev) if same_path(Path::new(prev.trim()), from) => true,
+    let since = match fs::read_to_string(&marker) {
+        Ok(prev) if same_path(Path::new(prev.trim()), from) => Some(fs::metadata(&marker).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)),
         Ok(_) => bail!("{} is being filled from another folder", to.display()),
-        Err(_) => false,
+        Err(_) => None,
     };
+    let resumed = since.is_some();
     if !resumed {
-        fs::write(&marker, from.to_string_lossy().as_bytes()).map_err(|e| anyhow!("{}: {e}", to.display()))?;
+        // On the disk before the first file: without it, half a copy would
+        // look like a data folder.
+        fs::File::create(&marker)
+            .and_then(|mut f| f.write_all(from.to_string_lossy().as_bytes()).and_then(|()| f.sync_all()))
+            .map_err(|e| anyhow!("{}: {e}", to.display()))?;
     }
     let mut created = vec![];
-    let result = copy_tree(from, to, resumed, &mut created)
+    let result = copy_tree(from, to, since, &mut created)
         .and_then(|()| verify_copy(from, to))
         .and_then(|stats| fs::remove_file(&marker).map(|()| stats).map_err(|e| anyhow!("{}: {e}", marker.display())));
     if result.is_err() {
@@ -386,9 +473,55 @@ pub fn copy_verified(from: &Path, to: &Path) -> Result<(u64, u64)> {
     result
 }
 
+/// Caches and notes about the copy itself stay behind.
+fn not_copied(rel: &Path, name: &std::ffi::OsStr) -> bool {
+    rel.as_os_str().is_empty() && (name == MOVING || name == OLD_PROFILE)
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (std::io::BufReader::with_capacity(1 << 16, fs::File::open(a)?), std::io::BufReader::with_capacity(1 << 16, fs::File::open(b)?));
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        let n = x.len().min(y.len());
+        if x[..n] != y[..n] || (n == 0 && x.len() != y.len()) {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+/// A file under its name is a whole one, written to the disk.
+fn copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let part = PathBuf::from(format!("{}{PART}", dst.display()));
+    let copy = || {
+        let mut from = fs::File::open(src)?;
+        let mut to = fs::File::create(&part)?;
+        std::io::copy(&mut from, &mut to)?;
+        let meta = from.metadata()?;
+        if let Ok(t) = meta.modified() {
+            let _ = to.set_modified(t);
+        }
+        to.sync_all()?;
+        drop(to);
+        let _ = fs::set_permissions(&part, meta.permissions());
+        crate::util::rename_retry(&part, dst)
+    };
+    copy().inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })
+}
+
 /// Copies the content of `from` into `to`, noting every file and folder it
-/// creates (for `undo`). Existing files are an error unless `overwrite`.
-pub fn copy_tree(from: &Path, to: &Path, overwrite: bool, created: &mut Vec<PathBuf>) -> Result<()> {
+/// creates (for `undo`). Existing files are an error, except in a copy that was
+/// cut short: those written `since` it began belong to someone else, too.
+pub fn copy_tree(from: &Path, to: &Path, since: Option<SystemTime>, created: &mut Vec<PathBuf>) -> Result<()> {
     if !to.is_dir() {
         fs::create_dir_all(to).map_err(|e| anyhow!("{}: {e}", to.display()))?;
         created.push(to.to_path_buf());
@@ -398,7 +531,7 @@ pub fn copy_tree(from: &Path, to: &Path, overwrite: bool, created: &mut Vec<Path
         let dir = from.join(&rel);
         for e in fs::read_dir(&dir).map_err(|e| anyhow!("{}: {e}", dir.display()))? {
             let e = e.map_err(|e| anyhow!("{}: {e}", dir.display()))?;
-            if rel.as_os_str().is_empty() && e.file_name() == MOVING {
+            if not_copied(&rel, &e.file_name()) {
                 continue;
             }
             let r = rel.join(e.file_name());
@@ -413,7 +546,14 @@ pub fn copy_tree(from: &Path, to: &Path, overwrite: bool, created: &mut Vec<Path
                 stack.push(r);
                 continue;
             }
-            if exists && !overwrite {
+            if exists && kind.is_file() {
+                match since {
+                    None => bail!("{} already exists", dst.display()),
+                    Some(_) if same_content(&src, &dst).unwrap_or(false) => continue,
+                    Some(t) if fs::metadata(&dst).and_then(|m| m.modified()).is_ok_and(|m| m > t) => bail!("{} has newer data", dst.display()),
+                    Some(_) => {}
+                }
+            } else if exists && since.is_none() {
                 bail!("{} already exists", dst.display());
             }
             if !exists {
@@ -422,7 +562,7 @@ pub fn copy_tree(from: &Path, to: &Path, overwrite: bool, created: &mut Vec<Path
             if kind.is_symlink() {
                 copy_link(&src, &dst)?;
             } else {
-                fs::copy(&src, &dst).map_err(|e| anyhow!("{}: {e}", src.display()))?;
+                copy_file(&src, &dst).map_err(|e| anyhow!("{}: {e}", src.display()))?;
             }
         }
     }
@@ -446,7 +586,11 @@ fn copy_link(src: &Path, _dst: &Path) -> Result<()> {
     bail!("{} is a link", src.display())
 }
 
-/// Every file of `from` is in `to`, with the same size. Returns (files, bytes).
+/// Session logs may be larger; what Vytty cannot do without is not.
+const COMPARED: u64 = 16 * 1024 * 1024;
+
+/// Every file of `from` is in `to`, with the same content (large ones: the same
+/// size). Returns (files, bytes).
 pub fn verify_copy(from: &Path, to: &Path) -> Result<(u64, u64)> {
     let (mut files, mut bytes) = (0u64, 0u64);
     let mut stack = vec![PathBuf::new()];
@@ -454,7 +598,7 @@ pub fn verify_copy(from: &Path, to: &Path) -> Result<(u64, u64)> {
         let dir = from.join(&rel);
         for e in fs::read_dir(&dir).map_err(|e| anyhow!("{}: {e}", dir.display()))? {
             let e = e.map_err(|e| anyhow!("{}: {e}", dir.display()))?;
-            if rel.as_os_str().is_empty() && e.file_name() == MOVING {
+            if not_copied(&rel, &e.file_name()) {
                 continue;
             }
             let r = rel.join(e.file_name());
@@ -473,7 +617,7 @@ pub fn verify_copy(from: &Path, to: &Path) -> Result<(u64, u64)> {
             } else {
                 let len = e.metadata().map_err(|e| anyhow!("{}: {e}", src.display()))?.len();
                 let got = fs::symlink_metadata(&dst).ok().filter(|m| m.is_file()).map(|m| m.len());
-                if got != Some(len) {
+                if got != Some(len) || (len <= COMPARED && !same_content(&src, &dst).unwrap_or(false)) {
                     bail!("{} was not copied completely", dst.display());
                 }
                 files += 1;
@@ -593,13 +737,14 @@ mod tests {
         fs::write(dir.join("sessions.json"), r#"{"folders":[],"sessions":[{"id":"a"}]}"#).unwrap();
         fs::write(dir.join("vault.json"), b"{}").unwrap();
         fs::write(dir.join("vault.remember.json"), b"{\"store\":\"dpapi\"}").unwrap();
-        fs::write(dir.join(".webview/EBWebView/Default/Cookies"), vec![7u8; 5000]).unwrap();
+        fs::write(dir.join(".webview/EBWebView/Default/Cookies"), b"cache").unwrap();
+        fs::write(dir.join("logs/sw2#2026-12-01.log"), vec![7u8; 5000]).unwrap();
         fs::write(dir.join("logs/sw1#2026-12-01.log"), b"SW1#show run\n").unwrap();
     }
 
     fn assert_filled(dir: &Path) {
         assert!(has_data(dir), "{}", dir.display());
-        assert_eq!(fs::read(dir.join(".webview/EBWebView/Default/Cookies")).unwrap(), vec![7u8; 5000]);
+        assert_eq!(fs::read(dir.join("logs/sw2#2026-12-01.log")).unwrap(), vec![7u8; 5000]);
         assert_eq!(fs::read(dir.join("vault.remember.json")).unwrap(), b"{\"store\":\"dpapi\"}");
         assert!(dir.join("logs/sw1#2026-12-01.log").is_file());
     }
@@ -639,6 +784,7 @@ mod tests {
         assert!(env.root.join("home/.config/Vytty/location.json").is_file());
         assert_eq!(read_pointer(&env.dirs), p);
         // A chosen folder wins over the default.
+        fs::create_dir_all(env.root.join("D/Data")).unwrap();
         write_pointer(&env.dirs, &Pointer { data_dir: Some(env.root.join("D/Data")), move_from: None }).unwrap();
         let loc = env.resolve();
         assert_eq!((loc.dir, loc.source), (env.root.join("D/Data"), DataSource::Chosen));
@@ -762,7 +908,7 @@ mod tests {
         let (files, bytes) = verify_copy(&from, &from).unwrap();
         assert_eq!(files, 6);
         assert!(bytes > 5000);
-        assert_eq!(move_dir(&from, &to).unwrap(), Moved::Copied { files, bytes, old_left: false });
+        assert_eq!(move_dir(&from, &to).unwrap(), Moved::Copied { files, bytes, left: vec![] });
         assert_filled(&to);
         assert_eq!(fs::read(to.join("readme.txt")).unwrap(), b"mine");
         assert!(!from.exists() && !to.join(MOVING).exists());
@@ -793,10 +939,12 @@ mod tests {
         // A check that finds a file missing or shorter fails.
         let copy = env.root.join("copy");
         let mut created = vec![];
-        copy_tree(&from, &copy, false, &mut created).unwrap();
+        copy_tree(&from, &copy, None, &mut created).unwrap();
         assert_eq!(verify_copy(&from, &copy).unwrap().0, 6);
         fs::write(copy.join("vault.json"), b"{").unwrap();
         assert!(verify_copy(&from, &copy).unwrap_err().to_string().contains("not copied completely"));
+        fs::write(copy.join("vault.json"), b"\0\0").unwrap();
+        assert!(verify_copy(&from, &copy).unwrap_err().to_string().contains("not copied completely"), "the right size is not enough");
         fs::remove_file(copy.join("vault.json")).unwrap();
         assert!(verify_copy(&from, &copy).is_err());
         undo(&created);
@@ -812,10 +960,22 @@ mod tests {
         fs::create_dir_all(&to).unwrap();
         fs::write(to.join(MOVING), from.to_string_lossy().as_bytes()).unwrap();
         fs::write(to.join("settings.json"), b"{\"half").unwrap();
+        fs::File::options().write(true).open(to.join("settings.json")).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        fs::write(to.join("vault.json"), b"{}").unwrap(); // copied before
         assert!(!has_data(&to));
         assert!(matches!(move_dir(&from, &to).unwrap(), Moved::Copied { .. }));
         assert_filled(&to);
         assert!(!from.exists());
+        // Another Vytty has used the folder since: its data is newer, and stays.
+        let used = env.root.join("used");
+        fill(&from);
+        fs::create_dir_all(&used).unwrap();
+        fs::write(used.join(MOVING), from.to_string_lossy().as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(used.join("sessions.json"), b"{\"newer\":1}").unwrap();
+        assert!(move_dir(&from, &used).unwrap_err().to_string().contains("newer data"));
+        assert_eq!(fs::read(used.join("sessions.json")).unwrap(), b"{\"newer\":1}");
+        assert_filled(&from);
         // A marker from another folder: hands off.
         let other = env.root.join("other");
         fill(&other);
@@ -831,27 +991,34 @@ mod tests {
         let env = Env::new();
         let current = env.default();
         fill(&current);
+        let at = Location::new(current.clone(), DataSource::Default, None);
         let docs = env.root.join("home/Documents");
         let loc = docs.to_string_lossy().to_string();
-        assert_eq!(check_target(&current, &loc, " VyttyNew ").unwrap(), docs.join("VyttyNew"));
+        assert_eq!(check_target(&at, &loc, " VyttyNew ").unwrap(), Target { dir: docs.join("VyttyNew"), existing: false });
         assert!(!docs.join("VyttyNew").exists(), "the check leaves nothing behind");
         // An empty folder is fine, and stays.
         fs::create_dir_all(docs.join("Empty")).unwrap();
-        assert!(check_target(&current, &loc, "Empty").is_ok());
+        assert!(check_target(&at, &loc, "Empty").is_ok());
         assert!(docs.join("Empty").is_dir());
-        let err = |l: &str, n: &str| check_target(&current, l, n).unwrap_err().to_string();
+        let err = |l: &str, n: &str| check_target(&at, l, n).unwrap_err().to_string();
         fs::create_dir_all(docs.join("Full")).unwrap();
         fs::write(docs.join("Full/x.txt"), b"x").unwrap();
         assert!(err(&loc, "Full").contains("not empty"));
         assert!(err(&loc, "Vytty").contains("current data folder"));
         assert!(err(&current.to_string_lossy(), "logs2").contains("inside the current"));
+        // One with Vytty's data can be used as it is.
+        fill(&docs.join("Other"));
+        assert_eq!(check_target(&at, &loc, "Other").unwrap(), Target { dir: docs.join("Other"), existing: true });
+        assert!(err(&loc, &"x".repeat(170)).contains("too long"));
+        let away = Location { missing: Some(env.root.join("E/Vytty")), ..at.clone() };
+        assert!(check_target(&away, &loc, "Vytty").unwrap().existing, "the folder that stands in can stay");
         fs::write(docs.join("afile"), b"x").unwrap();
         assert!(err(&loc, "afile").contains("is a file"));
         assert!(err("", "Vytty").contains("Choose a location"));
         assert!(err("relative/dir", "Vytty").contains("full path"));
         assert!(err(&env.root.join("nope").to_string_lossy(), "Vytty").contains("does not exist"));
         for bad in ["", "  ", "a/b", "a\\b", "..", "con", "LPT1", "nul.txt", "x:y", "name."] {
-            assert!(check_target(&current, &loc, bad).is_err(), "{bad:?}");
+            assert!(check_target(&at, &loc, bad).is_err(), "{bad:?}");
         }
         #[cfg(unix)]
         {
@@ -895,6 +1062,42 @@ mod tests {
         assert_eq!((loc.dir, loc.source), (env.default(), DataSource::Default));
         assert_filled(&env.default());
         assert!(!env.root.join("home/.config/Vytty/location.json").exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_not_connected_stays_the_chosen_one() {
+        let env = Env::new();
+        let drive = env.root.join("E");
+        let away = env.root.join("E-away");
+        let chosen = drive.join("Vytty");
+        fill(&chosen);
+        write_pointer(&env.dirs, &Pointer { data_dir: Some(chosen.clone()), move_from: None }).unwrap();
+        fs::rename(&drive, &away).unwrap();
+        for _ in 0..2 {
+            let loc = env.resolve();
+            assert_eq!((loc.dir.clone(), loc.missing.clone()), (env.default(), Some(chosen.clone())));
+            assert!(loc.notice.is_some_and(|n| !n.ok && n.text.contains("not available")));
+            fill(&env.default()); // what this run writes
+        }
+        fs::rename(&away, &drive).unwrap();
+        let loc = env.resolve();
+        assert_eq!((loc.dir, loc.missing, loc.notice), (chosen.clone(), None, None), "back when the drive is");
+        // The same when it is to be moved, also to the default folder.
+        fs::remove_dir_all(env.default()).unwrap();
+        request_move(&env.launch, &env.dirs, &chosen, &env.default()).unwrap();
+        fs::rename(&drive, &away).unwrap();
+        assert_eq!(env.resolve().missing, Some(chosen.clone()));
+        fill(&env.default());
+        fs::rename(&away, &drive).unwrap();
+        assert_eq!(env.resolve().dir, chosen);
+        assert_filled(&chosen);
+        // Another folder with data, chosen in the settings.
+        let other = env.root.join("F/Vytty");
+        fill(&other);
+        use_existing(&env.launch, &env.dirs, &other).unwrap();
+        assert_eq!(env.resolve().dir, other);
+        use_existing(&env.launch, &env.dirs, &env.default()).unwrap();
+        assert_eq!((env.resolve().dir, read_pointer(&env.dirs)), (env.default(), Pointer::default()));
     }
 
     #[test]

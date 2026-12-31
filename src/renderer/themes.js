@@ -98,3 +98,44 @@ window.VYTTY_THEMES = (() => {
         brightBlack: '#3b6e3b', brightRed: '#ff8787', brightGreen: '#87ff87', brightYellow: '#f5ff87', brightBlue: '#87e1ff', brightMagenta: '#e1afff', brightCyan: '#87ffe1', brightWhite: '#e0ffe0' }),
   };
 })();
+
+// Text that can be read (WCAG: 4.5:1). A theme says what its colours are; what
+// is written on or with them is adjusted only as far as it takes.
+window.VyttyContrast = (() => {
+  const parse = (c) => {
+    const h = /^#([\da-f]{3,8})$/i.exec(c || '');
+    if (h) {
+      const x = h[1].length < 6 ? [...h[1]].map((d) => d + d).join('') : h[1];
+      return [0, 2, 4].map((i) => parseInt(x.slice(i, i + 2), 16));
+    }
+    const m = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(c || '');
+    return m ? m.slice(1, 4).map(Number) : null;
+  };
+  const hex = (rgb) => `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`;
+  const light = (rgb) => {
+    const [r, g, b] = rgb.map((v) => { const x = v / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  function ratio(a, b) {
+    const [x, y] = [parse(a), parse(b)];
+    if (!x || !y) return 21;
+    const [p, q] = [light(x), light(y)];
+    return (Math.max(p, q) + 0.05) / (Math.min(p, q) + 0.05);
+  }
+  const mix = (a, b, share) => {
+    const [x, y] = [parse(a), parse(b)];
+    return x && y ? hex(x.map((v, i) => v + (y[i] - v) * share)) : a;
+  };
+  const on = (back, own) => (own && ratio(own, back) >= 4.5 ? own : ['#ffffff', '#101010'].sort((a, b) => ratio(b, back) - ratio(a, back))[0]);
+
+  function readable(ui) {
+    const out = { ...ui, accentText: on(ui.accent, ui.accentText), dangerText: on(ui.danger, ui.dangerText) };
+    const worst = (c) => Math.min(...[ui.bg, ui.panel, ui.surface].map((b) => ratio(c, b)));
+    for (let share = 0; share <= 1; share += 0.04) {
+      out.muted = share ? mix(ui.muted, ui.text, share) : ui.muted;
+      if (worst(out.muted) >= 4.5) break;
+    }
+    return out;
+  }
+  return { ratio, readable };
+})();

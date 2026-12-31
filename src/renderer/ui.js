@@ -71,7 +71,6 @@
       else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
       else if (k === 'dataset') Object.assign(node.dataset, v);
       else if (k === 'text') node.textContent = v;
-      else if (k === 'html') node.innerHTML = v;
       else if (k in node && typeof v !== 'string') node[k] = v;
       else node.setAttribute(k, v === true ? '' : v);
     }
@@ -84,74 +83,165 @@
     return node;
   }
 
+  // Something to click that is not a <button>: also with Tab, Enter and Space.
+  function pressable(node, role = 'button') {
+    node.tabIndex = 0;
+    node.setAttribute('role', role);
+    node.addEventListener('keydown', (e) => {
+      if (e.target !== node || (e.key !== 'Enter' && e.key !== ' ')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      node.click();
+    });
+    return node;
+  }
+
+  // One choice out of several (role radio): Tab goes to the chosen one, the
+  // arrow keys go on to the next.
+  function choices(box, label) {
+    box.setAttribute('role', 'radiogroup');
+    if (label) box.setAttribute('aria-label', label);
+    box.addEventListener('keydown', (e) => {
+      const dir = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      const all = [...box.children];
+      const i = all.indexOf(document.activeElement);
+      if (!dir || i < 0) return;
+      e.preventDefault();
+      const next = all[(i + dir + all.length) % all.length];
+      next.click();
+      next.focus();
+    });
+    return box;
+  }
+  function choose(box, chosen) {
+    for (const n of box.children) {
+      n.setAttribute('aria-checked', String(n === chosen));
+      n.tabIndex = n === chosen || (!chosen && n === box.firstChild) ? 0 : -1;
+    }
+  }
+
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
   // ------------------------------------------------------------- modals
   const modalStack = [];
+  // A dialog the user did not open (a host key question, a password prompt)
+  // ignores Enter, Escape and clicks for a moment: they were meant for
+  // whatever was there before.
+  const GUARD_MS = 500;
+  // What rests while a dialog is open: everything but the title bar itself and
+  // the window buttons, so the window can always be moved and closed.
+  const BEHIND = ['#main', '#statusbar', '#quickconnect', '#toolbar', '#btn-sidebar'];
 
-  // focus: 'auto' (first field, as before) or 'primary' (the main button - for
-  // long dialogs such as Settings, so they open scrolled to the top).
-  function modal({ title, body, buttons = [], width = 460, onClose, className = '', focus = 'auto' }) {
+  function syncOverlay() {
+    const open = modalStack.length > 0;
+    document.getElementById('overlay').classList.toggle('show', open);
+    document.body.classList.toggle('modal-open', open);
+    for (const sel of BEHIND) {
+      const n = document.querySelector(sel);
+      if (n) n.inert = open;
+    }
+    modalStack.forEach((box, i) => {
+      box.inert = i < modalStack.length - 1;
+      box.classList.toggle('below', box.inert);
+    });
+  }
+
+  // focus: 'auto' (first field, then the main button, then Cancel), 'primary'
+  // (the main button - for long dialogs such as Settings, so they open scrolled
+  // to the top) or 'cancel'.
+  // enter: false - Enter only presses the button that has the focus.
+  // guard: true - see GUARD_MS.
+  // The returned promise has close(value), for dialogs that become pointless.
+  function modal({ title, body, buttons = [], width = 460, onClose, className = '', focus = 'auto', enter = true, guard = false }) {
     const overlay = document.getElementById('overlay');
     closeMenu();
-    return new Promise((resolve) => {
+    // Where the keyboard goes afterwards: back to a field, a terminal or what
+    // was reached with the keyboard - not to a button clicked with the mouse.
+    const opener = document.activeElement;
+    const back = opener && opener !== document.body && opener.matches(':focus-visible');
+    let close;
+    const result = new Promise((resolve) => {
       let done = false;
-      const close = (value) => {
+      close = (value) => {
         if (done) return;
         done = true;
+        const i = modalStack.indexOf(box);
+        if (i >= 0) modalStack.splice(i, 1);
         box.remove();
-        modalStack.splice(modalStack.indexOf(box), 1);
-        overlay.classList.toggle('show', modalStack.length > 0);
-        if (onClose) onClose(value);
+        syncOverlay();
+        try { if (onClose) onClose(value); } catch (e) { console.error(e); }
         resolve(value);
+        const f = document.activeElement;
+        if (back && (!f || f === document.body) && opener.isConnected && !opener.closest('[inert]')) opener.focus({ preventScroll: true });
         const top = modalStack[modalStack.length - 1];
         if (!top) window.dispatchEvent(new Event('vytty:modal-closed'));
+        else if (!top.contains(document.activeElement)) top.focus({ preventScroll: true });
       };
       const footer = el('div.modal-footer');
+      let running = false;
       for (const b of buttons) {
         const btn = el(`button.btn${b.primary ? '.primary' : ''}${b.danger ? '.danger' : ''}`, { type: 'button', text: b.label });
         if (b.left) btn.classList.add('left');
         btn.addEventListener('click', async () => {
+          if (done || running) return; // a double click presses once
           const v = b.value !== undefined ? b.value : b.label;
           if (b.validate) {
-            const ok = await b.validate();
+            running = true;
+            let ok = false;
+            try { ok = await b.validate(); } catch (e) { console.error(e); toast(e.message, 'error', 6000); }
+            running = false;
             if (!ok) return;
           }
           close(typeof b.result === 'function' ? b.result() : v);
         });
         footer.append(btn);
       }
-      const box = el(`div.modal${className ? `.${className}` : ''}`, { style: { width: typeof width === 'number' ? `${width}px` : width } },
-        el('div.modal-head', el('h2', { text: title }), el('button.icon-btn', { type: 'button', title: 'Close', on: { click: () => close(null) } }, icon('x'))),
-        el('div.modal-body', body),
-        buttons.length ? footer : null);
+      const h2 = el('h2', { text: title, id: `dlg-${uid()}` });
+      const box = el(`div.modal${className ? `.${className}` : ''}`, {
+        style: { width: typeof width === 'number' ? `${width}px` : width }, tabindex: '-1', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': h2.id,
+      },
+      el('div.modal-head', h2, el('button.icon-btn', { type: 'button', title: 'Close', on: { click: () => close(null) } }, icon('x'))),
+      el('div.modal-body', body),
+      buttons.length ? footer : null);
       box._close = close;
+      box._until = guard ? performance.now() + GUARD_MS : 0;
+      if (guard) {
+        const early = (e) => {
+          if (performance.now() >= box._until) return;
+          if (e.type === 'keydown' && !['Enter', 'Escape'].includes(e.key) && !(e.key === ' ' && e.target.tagName === 'BUTTON')) return;
+          e.preventDefault();
+          e.stopPropagation();
+        };
+        for (const ev of ['keydown', 'keyup', 'mousedown', 'click']) box.addEventListener(ev, early, true);
+      }
       box.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.shiftKey && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') {
+        if (enter && e.key === 'Enter' && !e.shiftKey && !e.isComposing && !/^(TEXTAREA|BUTTON|A)$/.test(e.target.tagName)) {
           const primary = footer.querySelector('.btn.primary');
           if (primary) { e.preventDefault(); primary.click(); }
         }
       });
       modalStack.push(box);
       overlay.append(box);
-      overlay.classList.add('show');
-      requestAnimationFrame(() => {
-        const f = focus === 'primary'
-          ? footer.querySelector('.btn.primary')
-          : box.querySelector('[autofocus]') || box.querySelector('input:not([type=checkbox]):not([disabled]), select, textarea') || footer.querySelector('.btn.primary');
-        if (f) f.focus({ preventScroll: focus === 'primary' });
-      });
+      syncOverlay();
+      const primary = footer.querySelector('.btn.primary');
+      const cancel = footer.querySelector('.btn:not(.primary):not(.danger):not(.left)');
+      const first = box.querySelector('[autofocus]') || box.querySelector('.modal-body :is(input:not([type=checkbox]), select, textarea):not([disabled])');
+      const f = (focus === 'cancel' && cancel) || (focus === 'primary' && primary) || (focus !== 'cancel' && first) || primary || cancel || box;
+      f.focus({ preventScroll: focus === 'primary' });
     });
+    result.close = close;
+    return result;
   }
 
   const hasModal = () => modalStack.length > 0;
   // Escape closes the top-most dialog wherever the focus is.
   window.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape' || !modalStack.length || menuEl) return;
+    const top = modalStack[modalStack.length - 1];
+    if (e.key !== 'Escape' || !top || menus.length || performance.now() < top._until) return;
     e.preventDefault();
     e.stopPropagation();
-    modalStack[modalStack.length - 1]._close(null);
+    top._close(null);
   });
 
   // With `checkbox: { label }` it resolves to { ok, checked } instead of a boolean.
@@ -166,76 +256,182 @@
 
   // A small "?" that shows a hint when pointed at (no text next to controls).
   function help(text) {
-    return el('span.help-tip', { title: text, tabindex: '0', 'aria-label': text, on: { click: (e) => { e.preventDefault(); e.stopPropagation(); } } }, '?');
+    return el('span.help-tip', { title: text, tabindex: '0', role: 'note', 'aria-label': text, on: { click: (e) => { e.preventDefault(); e.stopPropagation(); } } }, '?');
   }
 
-  function inputBox(title, label, { value = '', password = false, placeholder = '', okLabel = 'OK', checkbox } = {}) {
+  // `intro`: nodes above the field. The other options go to modal().
+  function inputBox(title, label, { value = '', password = false, placeholder = '', okLabel = 'OK', checkbox, intro = null, ...rest } = {}) {
     const input = el('input.input', { type: password ? 'password' : 'text', value, placeholder, autofocus: true, spellcheck: false });
     const cb = checkbox ? el('input', { type: 'checkbox', checked: !!checkbox.checked }) : null;
     return modal({
+      ...rest,
       title,
-      body: [el('label.field', el('span', { text: label }), input), cb ? el('label.check', cb, el('span', { text: checkbox.label })) : null],
+      body: [intro, el('label.field', el('span', { text: label }), input), cb ? el('label.check', cb, el('span', { text: checkbox.label })) : null],
       buttons: [{ label: 'Cancel', value: null }, { label: okLabel, primary: true, result: () => ({ value: input.value, checked: cb ? cb.checked : false }) }],
     });
   }
 
   // ------------------------------------------------------- context menu
-  let menuEl = null;
-  function closeMenu() {
-    if (menuEl) { menuEl.remove(); menuEl = null; }
+  // The open chain: the menu, then its open submenus. All of them sit in
+  // <body>, stay 6 px inside the window and scroll when they are taller.
+  const EDGE = 6;
+  const menus = [];
+  let menuOpener = null;
+
+  function closeMenu(from = 0) {
+    if (menus.length <= from) return;
+    const focused = menus.slice(from).some((m) => m.contains(document.activeElement));
+    while (menus.length > from) {
+      const m = menus.pop();
+      if (m._row) { m._row.classList.remove('open'); m._row.setAttribute('aria-expanded', 'false'); }
+      m.remove();
+    }
+    if (!focused) return;
+    if (from > 0) { menus[from - 1].focus({ preventScroll: true }); return; }
+    const back = menuOpener;
+    menuOpener = null;
+    if (back && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
   }
-  function contextMenu(x, y, items) {
-    closeMenu();
-    const build = (list) => {
-      const m = el('div.menu');
-      for (const it of list) {
-        if (!it) continue;
-        if (it === '-') { m.append(el('div.menu-sep')); continue; }
-        if (it.header) { m.append(el('div.menu-header', { text: it.header })); continue; }
-        const row = el(`div.menu-item${it.disabled ? '.disabled' : ''}${it.danger ? '.danger' : ''}`,
-          it.icon ? icon(it.icon, 14) : el('span.icon-spacer'),
-          el('span.menu-label', { text: it.label }),
-          it.checked ? el('span.menu-check', { text: '✓' }) : null,
-          it.shortcut ? el('span.menu-shortcut', { text: it.shortcut }) : null,
-          it.submenu ? icon('chevron', 12) : null);
-        if (it.submenu) {
-          const sub = build(it.submenu);
-          sub.classList.add('submenu');
-          row.append(sub);
-          row.addEventListener('mouseenter', () => {
-            const r = row.getBoundingClientRect();
-            sub.style.left = `${r.width - 4}px`;
-            sub.style.top = '-5px';
-            requestAnimationFrame(() => {
-              const sr = sub.getBoundingClientRect();
-              if (sr.right > window.innerWidth) sub.style.left = `${-sr.width + 4}px`;
-              if (sr.bottom > window.innerHeight) sub.style.top = `${window.innerHeight - sr.bottom - 8}px`;
-            });
-          });
-        } else if (!it.disabled) {
-          row.addEventListener('click', (e) => { e.stopPropagation(); closeMenu(); it.action && it.action(); });
-        }
-        m.append(row);
-      }
-      return m;
+
+  function placeMenu(m, x, y, anchor) {
+    const r = m.getBoundingClientRect();
+    const fit = (v, size, space) => Math.max(EDGE, Math.min(v, space - size - EDGE));
+    m.style.left = `${fit(x, r.width, window.innerWidth)}px`;
+    m.style.top = `${fit(anchor ? anchor.top - r.height - 4 : y, r.height, window.innerHeight)}px`;
+  }
+
+  function buildMenu(items, level) {
+    const m = el('div.menu', { role: 'menu', tabindex: '-1' });
+    let timer = null;
+    const openSub = (row, it, focusFirst) => {
+      clearTimeout(timer);
+      if (menus[level + 1] && menus[level + 1]._row === row) return;
+      closeMenu(level + 1);
+      const sub = buildMenu(it.submenu, level + 1);
+      sub.classList.add('submenu');
+      sub._row = row;
+      document.body.append(sub);
+      menus.push(sub);
+      row.classList.add('open');
+      row.setAttribute('aria-expanded', 'true');
+      const r = row.getBoundingClientRect();
+      const w = sub.getBoundingClientRect().width;
+      const right = r.right - 2;
+      placeMenu(sub, right + w + EDGE > window.innerWidth && r.left - w + 2 >= EDGE ? r.left - w + 2 : right, r.top - 5);
+      if (focusFirst) move(sub, 1, true);
     };
-    menuEl = build(items);
-    menuEl.classList.add('root-menu');
-    document.body.append(menuEl);
-    const r = menuEl.getBoundingClientRect();
-    menuEl.style.left = `${Math.min(x, window.innerWidth - r.width - 6)}px`;
-    menuEl.style.top = `${Math.min(y, window.innerHeight - r.height - 6)}px`;
+    for (const it of items) {
+      if (!it) continue;
+      if (it === '-') { m.append(el('div.menu-sep', { role: 'separator' })); continue; }
+      if (it.header) { m.append(el('div.menu-header', { text: it.header })); continue; }
+      const row = el(`div.menu-item${it.disabled ? '.disabled' : ''}${it.danger ? '.danger' : ''}`,
+        { role: it.checked !== undefined ? 'menuitemcheckbox' : 'menuitem', tabindex: '-1', title: it.title || '', 'aria-checked': it.checked !== undefined ? String(!!it.checked) : null, 'aria-disabled': it.disabled ? 'true' : null, 'aria-haspopup': it.submenu ? 'menu' : null },
+        it.icon ? icon(it.icon, 14) : el('span.icon-spacer'),
+        el('span.menu-label', { text: it.label }),
+        it.checked ? el('span.menu-check', { text: '✓' }) : null,
+        it.shortcut ? el('span.menu-shortcut', { text: it.shortcut }) : null,
+        it.submenu ? icon('chevron', 12) : null);
+      row._run = it.disabled ? null : (byKey) => {
+        if (it.submenu) { openSub(row, it, byKey); return; }
+        closeMenu();
+        if (it.action) it.action();
+      };
+      row.addEventListener('mouseenter', () => {
+        clearTimeout(timer);
+        if (it.submenu && !it.disabled) timer = setTimeout(() => { if (m.isConnected) openSub(row, it); }, 60);
+        else timer = setTimeout(() => closeMenu(level + 1), 160);
+      });
+      row.addEventListener('click', (e) => { e.stopPropagation(); if (row._run) row._run(false); });
+      m.append(row);
+    }
+    // On the way to the submenu the pointer may cross other entries.
+    m.addEventListener('mouseleave', () => clearTimeout(timer));
+    return m;
   }
-  window.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeMenu(); }, true);
-  window.addEventListener('blur', closeMenu);
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); }, true);
+
+  function move(m, dir, fromEnd) {
+    const rows = [...m.querySelectorAll('.menu-item:not(.disabled)')];
+    if (!rows.length) return;
+    const i = fromEnd ? (dir > 0 ? -1 : 0) : rows.indexOf(document.activeElement);
+    rows[(i + dir + rows.length) % rows.length].focus();
+  }
+
+  // Typing finds an entry: the next one with that text in it, so a long list
+  // of folders needs no scrolling.
+  let typed = '';
+  let typedAt = 0;
+  function find(m, key) {
+    const now = Date.now();
+    if (now - typedAt > 1000) typed = '';
+    typedAt = now;
+    typed += key.toLowerCase();
+    const rows = [...m.querySelectorAll('.menu-item:not(.disabled)')];
+    const text = (r) => r.querySelector('.menu-label').textContent.toLowerCase();
+    const from = Math.max(0, rows.indexOf(document.activeElement) + (typed.length === 1 ? 1 : 0));
+    const order = [...rows.slice(from), ...rows.slice(0, from)];
+    const hit = order.find((r) => text(r).startsWith(typed)) || order.find((r) => text(r).includes(typed));
+    if (hit) hit.focus();
+  }
+
+  // `anchor`: an element the menu opens above (the status bar).
+  function contextMenu(x, y, items, { anchor } = {}) {
+    closeMenu();
+    typed = '';
+    menuOpener = document.activeElement;
+    const m = buildMenu(items, 0);
+    m.classList.add('root-menu');
+    document.body.append(m);
+    menus.push(m);
+    placeMenu(m, x, y, anchor ? anchor.getBoundingClientRect() : null);
+    m.focus({ preventScroll: true });
+  }
+
+  window.addEventListener('mousedown', (e) => { if (menus.length && !menus.some((m) => m.contains(e.target))) closeMenu(); }, true);
+  window.addEventListener('blur', () => closeMenu());
+  window.addEventListener('resize', () => closeMenu());
+  window.addEventListener('keydown', (e) => {
+    if (!menus.length) return;
+    const level = menus.length - 1;
+    const m = menus[level];
+    const row = document.activeElement && m.contains(document.activeElement) && document.activeElement.classList.contains('menu-item') ? document.activeElement : null;
+    const keys = {
+      Escape: () => closeMenu(level),
+      Tab: () => closeMenu(),
+      ArrowDown: () => move(m, 1),
+      ArrowUp: () => move(m, -1, !row),
+      Home: () => move(m, 1, true),
+      End: () => move(m, -1, true),
+      ArrowRight: () => { if (row && row.getAttribute('aria-haspopup')) row._run(true); },
+      ArrowLeft: () => { if (level) { const back = m._row; closeMenu(level); back.focus(); } },
+      Enter: () => { if (row && row._run) row._run(true); },
+      ' ': () => { if (row && row._run) row._run(true); },
+    };
+    const letter = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
+    if (letter && (e.key !== ' ' || (typed && Date.now() - typedAt < 1000))) find(m, e.key);
+    else if (keys[e.key]) keys[e.key]();
+    else if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
 
   // --------------------------------------------------------------- toast
-  function toast(message, kind = 'info', ms = 3200) {
-    const t = el(`div.toast.${kind}`, { text: message });
-    document.getElementById('toasts').append(t);
+  // At most four at a time; the oldest goes first. ms 0: stays until it is
+  // clicked (or replaced by a newer one with the same `key`).
+  const TOASTS = 4;
+  function toast(message, kind = 'info', ms = 3200, { key } = {}) {
+    const holder = document.getElementById('toasts');
+    const drop = (t) => { if (t._gone) return; t._gone = true; t.classList.remove('show'); setTimeout(() => t.remove(), 300); };
+    if (key) for (const t of holder.children) if (t._key === key) drop(t);
+    const t = el(`div.toast.${kind}${ms ? '' : '.sticky'}`, { text: message, role: kind === 'error' ? 'alert' : 'status' });
+    t._key = key;
+    t._drop = () => drop(t);
+    if (!ms) t.addEventListener('click', () => drop(t));
+    holder.append(t);
+    const live = [...holder.children].filter((x) => !x._gone);
+    live.filter((x) => !x.classList.contains('sticky')).slice(0, Math.max(0, live.length - TOASTS)).forEach(drop);
     requestAnimationFrame(() => t.classList.add('show'));
-    setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 300); }, ms);
+    if (ms) setTimeout(() => drop(t), ms);
+    return t;
   }
 
   // --------------------------------------------------------------- misc
@@ -259,5 +455,5 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
-  window.UI = { el, $, $$, icon, help, modal, hasModal, confirmBox, inputBox, contextMenu, closeMenu, toast, uid, debounce, fmtSize, fmtDate };
+  window.UI = { el, pressable, choices, choose, $, $$, icon, help, modal, hasModal, confirmBox, inputBox, contextMenu, closeMenu, hasMenu: () => menus.length > 0, toast, uid, debounce, fmtSize, fmtDate };
 })();

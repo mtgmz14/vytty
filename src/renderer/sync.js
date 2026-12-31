@@ -12,6 +12,7 @@
     if (!Array.isArray(App.settings.folderSync)) App.settings.folderSync = [];
     return App.settings.folderSync;
   };
+  const openLocal = (j) => vytty.openPath(j.local).catch((e) => toast(e.message, 'error'));
   const sessionName = (j) => { const s = App.session(j.sessionId); return s ? s.name : 'Missing session'; };
 
   async function start(j) {
@@ -41,13 +42,21 @@
     render();
   }
 
+  // One local folder is the other one or inside it.
+  function overlaps(a, b) {
+    const norm = (p) => { const x = `${p.trim().replace(/[\\/]+/g, '/').replace(/\/$/, '')}/`; return App.info.platform === 'linux' ? x : x.toLowerCase(); };
+    return norm(a).startsWith(norm(b)) || norm(b).startsWith(norm(a));
+  }
+
   // New job (prefilled from the active SFTP tab) or edit of an existing one.
   async function edit(j, prefill = {}) {
     const isNew = !j;
     const ssh = App.tree.sessions.filter((s) => s.protocol === 'ssh');
     if (!ssh.length) { toast('Save an SSH session first - folder sync uses its login', 'error', 5000); return; }
     const t = App.active;
-    const fromTab = t && t.source.protocol === 'ssh' && t.source.id ? t : null;
+    const fromTab = t && t.source.protocol === 'ssh' && App.session(t.source.id) ? t : null;
+    // A folder of a server that is not saved must not end up with another server.
+    if (prefill.remote && !App.session(prefill.sessionId)) { toast('Save this session first - folder sync uses its login', 'error', 5000); return; }
     const cur = j || {
       sessionId: prefill.sessionId || (fromTab && fromTab.source.id) || ssh[0].id,
       remote: prefill.remote || (fromTab && fromTab.sftp && fromTab.sftp.cwd) || '~',
@@ -61,7 +70,7 @@
     const browse = el('button.btn', { type: 'button', on: { click: async () => { const d = await vytty.sync.pickLocal(local.value); if (d) local.value = d; } } }, icon('folderOpen', 14), 'Browse…');
     const exclude = el('input.input', { type: 'text', spellcheck: false, value: cur.exclude ?? DEFAULT_EXCLUDE });
     const del = el('input', { type: 'checkbox', checked: !!cur.mirrorDeletes });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const res = await modal({
       title: isNew ? 'Sync a server folder to this computer' : 'Edit folder sync',
       width: 560,
@@ -76,7 +85,8 @@
       buttons: [{ label: 'Cancel', value: null }, { label: isNew ? 'Start syncing' : 'Save', value: 'ok', primary: true, validate: () => {
         const l = local.value.trim();
         const abs = /^[a-zA-Z]:[\\/]|^\\\\|^\//.test(l);
-        const msg = !remote.value.trim() ? 'Enter the folder on the server' : !l ? 'Choose the folder on this computer' : !abs ? 'Use a full path for the folder on this computer' : '';
+        const same = l && jobs().find((x) => x !== j && overlaps(x.local, l));
+        const msg = !remote.value.trim() ? 'Enter the folder on the server' : !l ? 'Choose the folder on this computer' : !abs ? 'Use a full path for the folder on this computer' : same ? `Already used by the sync of ${same.remote}` : '';
         err.textContent = msg;
         err.classList.toggle('hidden', !msg);
         return !msg;
@@ -100,7 +110,7 @@
   const dotClass = (st, j) => {
     if (!j.enabled) return '';
     if (!st) return 'connecting';
-    return { watching: 'connected', warning: 'connecting', connecting: 'connecting', error: 'closed' }[st.state] || '';
+    return { watching: 'connected', warning: 'connecting', question: 'connecting', connecting: 'connecting', error: 'closed' }[st.state] || '';
   };
 
   function render() {
@@ -113,12 +123,13 @@
     }
     scroll.replaceChildren(...list.map((j) => {
       const st = states.get(j.id);
+      const ask = j.enabled && st && st.state === 'question';
       const info = !j.enabled ? 'Paused' : st ? st.message : 'Starting…';
       const files = st && st.files ? `${st.files} file${st.files === 1 ? '' : 's'} copied${st.last ? ` · last: ${st.last.split('/').pop()}` : ''}` : '';
       return el(`div.sync-row${j.enabled ? '' : '.paused'}`, {
-        title: `${sessionName(j)}\n${j.remote}  →  ${j.local}\n${info}${files ? `\n${files}` : ''}\n\nDouble-click to open the local folder`,
+        title: `${sessionName(j)}\n${j.remote}  →  ${j.local}\n${info}${st && st.errors && st.errors.length > 1 ? `\n${st.errors.slice(1, 12).join('\n')}` : ''}${files ? `\n${files}` : ''}\n\nDouble-click to open the local folder`,
         on: {
-          dblclick: () => vytty.openPath(j.local),
+          dblclick: () => openLocal(j),
           contextmenu: (e) => { e.preventDefault(); menu(e.clientX, e.clientY, j); },
         },
       },
@@ -126,7 +137,10 @@
       el('div.body',
         el('span.name', { text: sessionName(j) }),
         el('span.path', { text: `${j.remote}  →  ${j.local}` }),
-        el('span.state', { text: files ? `${info} · ${files}` : info })),
+        el('span.state', { text: files && !ask ? `${info} · ${files}` : info }),
+        ask ? el('div.sync-ask',
+          el('button.btn.small', { on: { click: () => vytty.sync.answer(j.id, false) } }, 'Keep them here'),
+          el('button.btn.small.danger', { on: { click: () => vytty.sync.answer(j.id, true) } }, 'Delete here too')) : null),
       el('button.icon-btn', { title: j.enabled ? 'Pause' : 'Resume', on: { click: (e) => { e.stopPropagation(); setEnabled(j, !j.enabled); } } }, icon(j.enabled ? 'pause' : 'play', 13)),
       el('button.icon-btn', { title: 'More', on: { click: (e) => { e.stopPropagation(); const r = e.currentTarget.getBoundingClientRect(); menu(r.left, r.bottom, j); } } }, icon('more', 13)));
     }));
@@ -134,7 +148,7 @@
 
   function menu(x, y, j) {
     contextMenu(x, y, [
-      { label: 'Open folder on this computer', icon: 'folderOpen', action: () => vytty.openPath(j.local) },
+      { label: 'Open folder on this computer', icon: 'folderOpen', action: () => openLocal(j) },
       j.enabled ? { label: 'Sync now', icon: 'refresh', action: () => start(j) } : null,
       { label: j.enabled ? 'Pause' : 'Resume', icon: j.enabled ? 'pause' : 'play', action: () => setEnabled(j, !j.enabled) },
       { label: 'Edit…', icon: 'edit', action: () => edit(j) },
@@ -150,6 +164,7 @@
       el('div.panel-scroll'));
     vytty.sync.onStatus((id, s) => {
       const prev = states.get(id);
+      if (s.state === 'question' && (!prev || prev.state !== 'question')) { App.emit('show-panel', 'sync'); toast(s.message, 'info', 6000); }
       states.set(id, s);
       const j = jobs().find((x) => x.id === id);
       if (j && s.downloaded && s.downloaded.length && prev && prev.state !== 'connecting') {

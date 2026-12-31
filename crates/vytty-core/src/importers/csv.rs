@@ -26,6 +26,8 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("baudRate", &["baud", "baudrate", "baud rate", "speed"]),
     ("platform", &["platform", "os", "device type", "vendor", "model", "highlight"]),
     ("color", &["color", "colour"]),
+    ("shell", &["shell"]),
+    ("shellArgs", &["shellargs", "shell arguments"]),
 ];
 
 pub fn detect_delimiter(line: &str) -> char {
@@ -50,7 +52,8 @@ pub fn detect_delimiter(line: &str) -> char {
     best.0
 }
 
-/// RFC 4180: quoted fields, doubled quotes, line breaks inside quotes.
+/// RFC 4180: quoted fields, doubled quotes, line breaks inside quotes. A quote
+/// inside a field that does not start with one is just a character (19").
 pub fn parse_rows(text: &str, delim: char) -> Vec<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut rows = vec![];
@@ -72,7 +75,8 @@ pub fn parse_rows(text: &str, delim: char) -> Vec<Vec<String>> {
             } else {
                 field.push(c);
             }
-        } else if c == '"' {
+        } else if c == '"' && field.trim().is_empty() {
+            field.clear();
             q = true;
         } else if c == delim {
             row.push(std::mem::take(&mut field));
@@ -99,14 +103,16 @@ pub fn parse_rows(text: &str, delim: char) -> Vec<Vec<String>> {
 }
 
 fn protocol_of(value: &str, port: &str, serial: bool) -> &'static str {
+    // Whole words: a "type" column may say "Communication switch".
     let v = value.to_lowercase();
-    if v.contains("ssh") {
+    let is = |names: &[&str]| v.split(|c: char| !c.is_alphanumeric()).any(|w| names.contains(&w) || names.contains(&w.trim_end_matches(|c: char| c.is_ascii_digit())));
+    if is(&["ssh", "sftp", "openssh"]) {
         "ssh"
-    } else if v.contains("telnet") {
+    } else if is(&["telnet"]) {
         "telnet"
-    } else if v.contains("serial") || v.contains("com") || v.contains("console") {
+    } else if is(&["serial", "com", "rs"]) || (serial && is(&["console"])) {
         "serial"
-    } else if v.contains("local") || v.contains("shell") || v.contains("powershell") || v.contains("cmd") {
+    } else if is(&["local", "shell", "powershell", "cmd"]) {
         "local"
     } else if serial {
         "serial"
@@ -120,6 +126,7 @@ fn protocol_of(value: &str, port: &str, serial: bool) -> &'static str {
 pub fn parse(input: &[u8]) -> Result<Obj> {
     static CIDR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/[0-9]+$").unwrap());
     static FOLDER_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*[\\/>]\s*").unwrap());
+    static OWN_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*/\s*").unwrap());
     static COLOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^#[0-9a-f]{6}$").unwrap());
     let text = decode_text(input);
     let first_line = text.split('\n').next().unwrap_or("").trim_end_matches('\r');
@@ -137,9 +144,15 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
     if !col.contains_key("host") && !col.contains_key("serialPath") {
         bail!("No host (or serial port) column found. Name it \"host\", \"hostname\" or \"ip\".");
     }
+    let own = header.starts_with(&["name", "folder", "protocol", "host", "port"].map(String::from));
     let mut tree = TreeBuilder::new(None);
     for r in rows.iter().skip(1) {
-        let get = |k: &str| col.get(k).and_then(|&i| r.get(i)).map(|v| v.trim().to_string()).unwrap_or_default();
+        let get = |k: &str| {
+            let v = col.get(k).and_then(|&i| r.get(i)).map(|v| v.trim()).unwrap_or_default();
+            // The apostrophe that keeps a spreadsheet from running "-edge" as a formula.
+            let guarded = v.strip_prefix('\'').filter(|x| x.trim_start_matches('\'').starts_with(['=', '+', '-', '@']));
+            guarded.unwrap_or(v).to_string()
+        };
         let (user, host) = split_user_host(&get("host"));
         let host = CIDR.replace(&host, "").to_string(); // "10.0.0.1/24" from IPAM exports
         let serial_path = get("serialPath");
@@ -154,7 +167,12 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
         let folder_id = if folder.is_empty() {
             None
         } else {
-            let segs: Vec<String> = FOLDER_SPLIT.split(&folder).map(String::from).collect();
+            // Our own export writes "/" between folders and "\/" for one in a name.
+            let segs: Vec<String> = if own {
+                OWN_SPLIT.split(&folder.replace("\\/", "\u{0}")).map(|x| x.replace('\u{0}', "/")).collect()
+            } else {
+                FOLDER_SPLIT.split(&folder).map(String::from).collect()
+            };
             tree.folder(&segs)
         };
         let name = [get("name"), host.clone(), serial_path.clone()].into_iter().find(|v| !v.is_empty()).unwrap_or_default();
@@ -175,8 +193,8 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
                 s.insert("flowControl".into(), json!("none"));
             }
             "local" => {
-                s.insert("shell".into(), json!(host));
-                s.insert("shellArgs".into(), json!(""));
+                s.insert("shell".into(), json!(if get("shell").is_empty() { host } else { get("shell") }));
+                s.insert("shellArgs".into(), json!(get("shellArgs")));
             }
             _ => {
                 let p = crate::util::parse_js_number(&port);
@@ -198,4 +216,25 @@ pub fn parse(input: &[u8]) -> Result<Obj> {
         tree.add(s, &protocol.to_uppercase());
     }
     Ok(tree.result())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_inside_a_field_are_characters() {
+        let rows = parse_rows("name,host\nrack 19\" A,10.0.0.1\nb,10.0.0.2\n \"c, d\",\"10.0.0.3\"\n\"say \"\"hi\"\"\",10.0.0.4\n", ',');
+        assert_eq!(rows[1..], [["rack 19\" A", "10.0.0.1"], ["b", "10.0.0.2"], ["c, d", "10.0.0.3"], ["say \"hi\"", "10.0.0.4"]].map(|r| r.map(String::from).to_vec()));
+    }
+
+    #[test]
+    fn protocols_by_whole_words() {
+        for (v, port, serial, want) in [
+            ("Communication switch", "", false, "ssh"), ("SSH2", "", false, "ssh"), ("ssh/telnet", "", false, "ssh"), ("Telnet", "", false, "telnet"), ("COM3", "", false, "serial"),
+            ("Serial console", "", false, "serial"), ("Console server", "", false, "ssh"), ("Firewall", "23", false, "telnet"), ("", "", true, "serial"), ("local shell", "", false, "local"),
+        ] {
+            assert_eq!(protocol_of(v, port, serial), want, "{v}");
+        }
+    }
 }

@@ -4,6 +4,8 @@
 //! "user@host:~$", "[user@host ~]$"), so a device reached by IP or by name
 //! ends up in one file; output before the first prompt (banner, login) is held
 //! until it is known. Without a recognisable prompt the session's host is used.
+//! Only a prompt that waits for input counts: "word>" at the start of a line of
+//! output is a text file on the screen, not another device.
 //! Output is turned into plain text with a tiny line emulator (handles \r, \b,
 //! erase-line and cursor left/right) so "--More--" prompts and progress bars do
 //! not leave garbage.
@@ -13,10 +15,10 @@
 //! disconnects) of every session, folder sync included.
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 fn day_stamp() -> String {
@@ -88,19 +90,29 @@ impl Default for LogSettings {
 #[derive(Default)]
 struct Queue {
     files: HashMap<PathBuf, String>,
+    /// Added since the last write.
     bytes: usize,
 }
+
+/// Text kept for files that cannot be written, all together.
+const MAX_WAITING: usize = 8 * 1024 * 1024;
+
+/// Called when writing starts to fail (with the reason) and when it works again.
+type OnState = Box<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// Writes are batched per file: syncing on every line made busy terminals lag.
 pub struct Logger {
     settings: RwLock<LogSettings>,
     default_dir: PathBuf,
     queue: Mutex<Queue>,
+    /// Why the last write failed.
+    problem: Mutex<Option<String>>,
+    on_state: OnceLock<OnState>,
 }
 
 impl Logger {
     pub fn new(default_dir: PathBuf) -> Arc<Self> {
-        let logger = Arc::new(Logger { settings: RwLock::new(LogSettings::default()), default_dir, queue: Mutex::new(Queue::default()) });
+        let logger = Arc::new(Logger { settings: RwLock::new(LogSettings::default()), default_dir, queue: Mutex::new(Queue::default()), problem: Mutex::new(None), on_state: OnceLock::new() });
         let weak: Weak<Logger> = Arc::downgrade(&logger);
         std::thread::Builder::new()
             .name("vytty-log-flush".into())
@@ -118,6 +130,20 @@ impl Logger {
     /// Applies the "logging" part of the settings.
     pub fn configure(&self, v: &Value) {
         self.flush();
+        let before = self.log_dir();
+        self.set(v);
+        let now = self.log_dir();
+        if now != before {
+            // What could not be written to the old folder goes to the new one.
+            let mut q = self.queue.lock().unwrap();
+            for (file, text) in std::mem::take(&mut q.files) {
+                let to = file.strip_prefix(&before).map(|rel| now.join(rel)).unwrap_or(file);
+                q.files.entry(to).or_default().insert_str(0, &text);
+            }
+        }
+    }
+
+    fn set(&self, v: &Value) {
         let mut s = self.settings.write().unwrap();
         let b = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         *s = LogSettings {
@@ -126,6 +152,16 @@ impl Logger {
             timestamps: b("timestamps", s.timestamps),
             session_tag: b("sessionTag", s.session_tag),
         };
+    }
+
+    /// Tells `f` when writing starts to fail and when it works again.
+    pub fn on_state(&self, f: impl Fn(Option<&str>) + Send + Sync + 'static) {
+        let _ = self.on_state.set(Box::new(f));
+    }
+
+    /// Why nothing can be written right now.
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().unwrap().clone()
     }
 
     pub fn settings(&self) -> LogSettings {
@@ -157,7 +193,10 @@ impl Logger {
     }
 
     fn file_for(&self, host: &str) -> PathBuf {
-        self.log_dir().join(format!("{}#{}.log", safe_name(host), day_stamp()))
+        // A device cannot write to the log of Vytty itself.
+        let name = safe_name(host);
+        let own = if name.eq_ignore_ascii_case(EVENTS_LOG) { "_" } else { "" };
+        self.log_dir().join(format!("{name}{own}#{}.log", day_stamp()))
     }
 
     fn append(&self, file: PathBuf, text: &str) {
@@ -167,7 +206,8 @@ impl Logger {
             q.bytes += text.len();
             q.bytes > 256 * 1024
         };
-        if flush_now {
+        // A folder that does not answer is left to the thread that writes.
+        if flush_now && self.problem.lock().unwrap().is_none() {
             self.flush();
         }
     }
@@ -178,14 +218,51 @@ impl Logger {
             q.bytes = 0;
             std::mem::take(&mut q.files)
         };
+        if files.is_empty() {
+            return;
+        }
+        let mut failed: Option<String> = None;
         for (file, text) in files {
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
+            let write = || {
+                if let Some(dir) = file.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::OpenOptions::new().create(true).append(true).open(&file)?.write_all(text.as_bytes())
+            };
+            if let Err(e) = write() {
+                failed.get_or_insert_with(|| format!("{}: {e}", file.display()));
+                self.keep(file, text);
             }
-            match std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes())) {
-                Ok(()) => {}
-                Err(e) => eprintln!("[vytty] log write failed: {e}"),
+        }
+        let changed = {
+            let mut p = self.problem.lock().unwrap();
+            let changed = p.is_some() != failed.is_some();
+            *p = failed.clone();
+            changed
+        };
+        if changed {
+            if let Some(e) = &failed {
+                eprintln!("[vytty] log write failed: {e}");
             }
+            if let Some(f) = self.on_state.get() {
+                f(failed.as_deref());
+            }
+        }
+    }
+
+    /// Not written: back to the front of the queue, for the next try. When
+    /// there is too much of it, the oldest lines go.
+    fn keep(&self, file: PathBuf, text: String) {
+        let mut q = self.queue.lock().unwrap();
+        q.files.entry(file).or_default().insert_str(0, &text);
+        while q.files.values().map(String::len).sum::<usize>() > MAX_WAITING {
+            let Some(t) = q.files.values_mut().max_by_key(|t| t.len()) else { break };
+            let mut half = t.len() / 2;
+            while !t.is_char_boundary(half) {
+                half += 1;
+            }
+            let cut = t[half..].find('\n').map(|i| half + i + 1).unwrap_or(t.len());
+            t.replace_range(..cut, &format!("===== [{} {}] {} KB of the log could not be saved =====\n", day_stamp(), time_stamp(), cut / 1024));
         }
     }
 }
@@ -230,6 +307,12 @@ pub fn host_from_prompt(text: &str, partial: bool) -> Option<String> {
 
 const HOLD: Duration = Duration::from_secs(30);
 const HOLD_BYTES: usize = 512 * 1024;
+/// How long a prompt has to stand there to be one that waits for input.
+const PROMPT_REST: Duration = Duration::from_millis(200);
+/// The furthest column the cursor can be sent to: no terminal is wider.
+const MAX_COLUMN: usize = 4096;
+/// A longer line is cut in two.
+const MAX_LINE: usize = 64 * 1024;
 
 pub struct SessionLog {
     logger: Arc<Logger>,
@@ -243,6 +326,10 @@ pub struct SessionLog {
     line: Vec<char>,
     cursor: usize,
     esc: String,
+    /// The last line looks like the prompt of this host, since then.
+    prompt: Option<(String, Instant)>,
+    /// When the log moved to another device.
+    moves: VecDeque<Instant>,
 }
 
 impl SessionLog {
@@ -260,6 +347,8 @@ impl SessionLog {
             line: vec![],
             cursor: 0,
             esc: String::new(),
+            prompt: None,
+            moves: VecDeque::new(),
         };
         if log.enabled {
             let open = format!("\n===== [{} {}] OPEN  \"{}\" ({}) =====\n", day_stamp(), time_stamp(), name, descriptor);
@@ -288,6 +377,15 @@ impl SessionLog {
         if host.is_empty() || self.host.as_deref() == Some(host) {
             return;
         }
+        if self.host.is_some() {
+            // Nobody visits more devices in a minute; a server that plays with
+            // its prompt does not get a file for every name.
+            self.moves.retain(|t| t.elapsed() < Duration::from_secs(60));
+            if self.moves.len() >= 10 {
+                return;
+            }
+            self.moves.push_back(Instant::now());
+        }
         let stamp = format!("[{} {}]", day_stamp(), time_stamp());
         if let Some(prev) = &self.host {
             let (a, b) = (self.logger.file_for(prev), self.logger.file_for(host));
@@ -305,9 +403,19 @@ impl SessionLog {
 
     /// Called about once a second: after 30 s without a prompt, use the fallback name.
     pub fn tick(&mut self) {
+        self.at_prompt(PROMPT_REST);
         if self.enabled && self.host.is_none() && self.started.elapsed() >= HOLD {
             let fb = self.fallback.clone();
             self.set_host(&fb);
+        }
+    }
+
+    /// Nothing came after the prompt for `rest`: it is one.
+    fn at_prompt(&mut self, rest: Duration) {
+        if self.prompt.as_ref().is_some_and(|(_, since)| since.elapsed() >= rest) {
+            if let Some((h, _)) = self.prompt.take() {
+                self.set_host(&h);
+            }
         }
     }
 
@@ -327,14 +435,14 @@ impl SessionLog {
         let text: String = self.line.iter().collect::<String>().trim_end().to_string();
         self.line.clear();
         self.cursor = 0;
-        if let Some(h) = host_from_prompt(&text, false) {
-            self.set_host(&h);
-        }
         let line = format!("{}{}\n", self.prefix(), text);
         self.out(&line);
     }
 
     fn put_char(&mut self, ch: char) {
+        if self.cursor >= MAX_LINE {
+            self.emit_line();
+        }
         if self.cursor < self.line.len() {
             self.line[self.cursor] = ch;
         } else {
@@ -362,8 +470,9 @@ impl SessionLog {
                 _ => {}
             },
             'D' => self.cursor = self.cursor.saturating_sub(count),
-            'C' => self.cursor += count,
-            'G' => self.cursor = count.saturating_sub(1),
+            // Not further than the text goes, or than a screen is wide.
+            'C' => self.cursor = self.cursor.saturating_add(count).min(self.line.len().max(MAX_COLUMN)),
+            'G' => self.cursor = count.saturating_sub(1).min(self.line.len().max(MAX_COLUMN)),
             _ => {}
         }
     }
@@ -372,6 +481,8 @@ impl SessionLog {
         if !self.enabled || !self.logger.settings().enabled {
             return;
         }
+        self.at_prompt(PROMPT_REST);
+        self.prompt = None;
         for ch in text.chars() {
             if !self.esc.is_empty() {
                 self.esc.push(ch);
@@ -398,13 +509,11 @@ impl SessionLog {
             }
         }
         // A prompt waiting for input is the last, unterminated line.
-        if self.host.is_none() && !self.line.is_empty() && self.line.len() < 200 {
+        if !self.line.is_empty() && self.line.len() < 200 {
             let joined: String = self.line.iter().collect();
             let t = joined.trim_end();
             let candidate = if t.len() < joined.len() { format!("{t} ") } else { joined.clone() };
-            if let Some(h) = host_from_prompt(&candidate, true) {
-                self.set_host(&h);
-            }
+            self.prompt = host_from_prompt(&candidate, true).map(|h| (h, Instant::now()));
         }
     }
 
@@ -412,6 +521,7 @@ impl SessionLog {
         if !self.enabled {
             return;
         }
+        self.at_prompt(Duration::ZERO);
         if !self.line.is_empty() {
             self.emit_line();
         }
@@ -487,6 +597,88 @@ mod tests {
         assert!(text.contains("[core] SW1#show run\n"), "{text}");
         assert!(text.contains("[core]  interface Gi1\n"), "{text}");
         assert!(text.contains("CLOSE \"core\" (Closed by user)"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_that_looks_like_a_prompt_is_not_one() {
+        let dir = std::env::temp_dir().join(format!("vytty-log-{}", crate::util::uid()));
+        let logger = Logger::new(dir.clone());
+        let rest = || std::thread::sleep(PROMPT_REST + Duration::from_millis(20));
+        let mut log = SessionLog::new(logger.clone(), "box", "ssh", true, "10.0.0.1");
+        log.write("Welcome\r\nadmin@box1:~$ ");
+        rest();
+        log.write("cat page.html\r\nbr>\r\nspan> text\r\nissue#12\r\nadmin@box1:~$ ");
+        rest();
+        log.write("ssh sw1\r\nVytty-events#");
+        rest();
+        log.write("exit\r\n");
+        for i in 0..50 {
+            log.write(&format!("host{i}#"));
+            log.write("\r\n");
+        }
+        log.close("");
+        let mut names: Vec<String> = read_dir_file_names(&dir).into_iter().map(|n| n.split('#').next().unwrap().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["Vytty-events_", "box1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cursor_cannot_leave_the_screen() {
+        let dir = std::env::temp_dir().join(format!("vytty-log-{}", crate::util::uid()));
+        let logger = Logger::new(dir.clone());
+        logger.configure(&json!({ "timestamps": false, "sessionTag": false }));
+        let mut log = SessionLog::new(logger.clone(), "x", "telnet", true, "x");
+        log.write("a\x1b[30000000Cb\x1b[18446744073709551615C\x1b[60000000Gc\r\n\x1b[5Gd\r\n");
+        assert!(log.line.capacity() <= 2 * MAX_COLUMN + 2, "{}", log.line.capacity());
+        for _ in 0..300 {
+            log.write(&"y".repeat(1000));
+        }
+        assert!(log.line.len() <= MAX_LINE);
+        log.close("");
+        let text = std::fs::read_to_string(logger.file_for("x")).unwrap();
+        assert!(text.contains("\n    d\n"));
+        assert_eq!(text.matches('y').count(), 300_000);
+        assert!(text.len() < 330_000, "{}", text.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_that_is_away_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("vytty-log-{}", crate::util::uid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = dir.join("logs");
+        std::fs::write(&logs, "a file in the way").unwrap();
+        let logger = Logger::new(logs.clone());
+        let states = Arc::new(Mutex::new(vec![]));
+        let s2 = states.clone();
+        logger.on_state(move |p| s2.lock().unwrap().push(p.is_some()));
+        logger.event("a", Level::Info, "first");
+        logger.flush();
+        assert!(logger.problem().is_some());
+        logger.event("a", Level::Info, "second");
+        logger.flush();
+        std::fs::remove_file(&logs).unwrap();
+        logger.flush();
+        assert!(logger.problem().is_none());
+        assert_eq!(*states.lock().unwrap(), [true, false]);
+        let text = std::fs::read_to_string(logger.events_file()).unwrap();
+        assert!(text.find("first").unwrap() < text.find("second").unwrap(), "{text}");
+
+        // Another folder is chosen while the first one is away.
+        std::fs::remove_dir_all(&logs).unwrap();
+        std::fs::write(&logs, "in the way again").unwrap();
+        logger.event("a", Level::Info, "third");
+        logger.configure(&json!({ "dir": dir.join("other").to_string_lossy() }));
+        logger.flush();
+        assert!(std::fs::read_to_string(logger.events_file()).unwrap().contains("third"));
+        // It does not grow for ever.
+        for _ in 0..20 {
+            logger.keep(dir.join("x.log"), format!("{}\n", "z".repeat(99)).repeat(10_000));
+        }
+        let waiting = logger.queue.lock().unwrap().files.values().map(String::len).sum::<usize>();
+        assert!(waiting <= MAX_WAITING && waiting > MAX_WAITING / 4, "{waiting}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

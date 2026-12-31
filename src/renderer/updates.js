@@ -8,7 +8,10 @@
   let timer = null;
 
   async function check(manual = false) {
-    if (busy) return;
+    if (busy) {
+      if (manual) toast('An update is already being checked or downloaded', 'info');
+      return;
+    }
     busy = true;
     try {
       let info;
@@ -66,7 +69,7 @@
   async function install(info) {
     const bar = el('div', { style: { height: '100%', width: '0%', background: 'var(--accent)', transition: 'width .15s' } });
     const label = el('p.muted', { style: { fontSize: '12px', marginTop: '8px' }, text: 'Starting download…' });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     let finished = false;
     const off = vytty.update.onProgress((got, total, phase) => {
       if (phase === 'extract') { bar.style.width = '100%'; label.textContent = 'Unpacking…'; return; }
@@ -100,11 +103,12 @@
     await dialog;
   }
 
+  // Only a change of this option starts the count again, not every saved setting.
   function schedule() {
+    const on = !!App.settings.updates.autoCheck;
+    if (on === (timer !== null)) return;
     clearInterval(timer);
-    timer = null;
-    if (!App.settings.updates.autoCheck) return;
-    timer = setInterval(() => check(false), EVERY);
+    timer = on ? setInterval(() => check(false), EVERY) : null;
   }
 
   App.checkUpdates = check;

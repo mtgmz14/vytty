@@ -224,6 +224,45 @@ fn csv_export_escapes_and_reimports() {
     assert!(csv.contains("console,,serial,,,,,COM3,9600"), "{csv}");
     let back = parse_import("csv", csv.as_bytes(), None).unwrap();
     assert_eq!(sessions(&back).len(), 4);
+    assert_eq!(by_name(&back, "=cmd")["host"], json!("10.0.0.2"));
+}
+
+/// Values that mean something in the exported file stay values.
+#[test]
+fn exports_keep_values_apart() {
+    let tree = json!({
+        "folders": [{"id": "f1", "name": "DC/1", "parentId": null}, {"id": "f2", "name": "Lab\nHost *", "parentId": null}],
+        "sessions": [
+            {"id": "a", "name": "-edge", "protocol": "ssh", "host": "2001:db8::1", "port": 22, "username": "CORP\\jan", "folderId": "f1", "keyPath": "C:\\keys\\%me%\\id x",
+             "forwards": [{"type": "L", "listenHost": "::1", "listenPort": 80, "destHost": "2001:db8::5", "destPort": 443}, {"type": "L", "listenPort": 81, "destHost": "x\n    ProxyCommand calc", "destPort": 1}]},
+            {"id": "b", "name": "evil\n    ProxyCommand calc", "protocol": "ssh", "host": "10.0.0.1", "port": 22, "username": "jan kowalski", "folderId": "f2"},
+            {"id": "c", "name": "evil host", "protocol": "ssh", "host": "10.0.0.2\n    ProxyCommand calc", "port": 22, "folderId": null},
+            {"id": "d", "name": "shell", "protocol": "local", "shell": "/bin/zsh", "shellArgs": "-l", "folderId": null}
+        ]
+    });
+    let ssh = to_ssh_config(&tree);
+    assert!(ssh.contains("    LocalForward [::1]:80 [2001:db8::5]:443\n"), "{ssh}");
+    assert!(ssh.contains("    IdentityFile \"C:\\keys\\%%me%%\\id x\"\n"), "{ssh}");
+    assert!(ssh.lines().all(|l| !l.trim_start().starts_with("ProxyCommand") && !l.starts_with("Host *")), "{ssh}");
+    assert!(!ssh.contains("10.0.0.2"), "{ssh}");
+
+    let inv = to_ansible_inventory(&tree);
+    assert!(inv.contains("ansible_host=2001:db8::1 ansible_user='CORP\\jan'") && inv.contains("ansible_user='jan kowalski'"), "{inv}");
+
+    let back = parse_import("csv", to_csv(&tree).as_bytes(), None).unwrap();
+    let edge = by_name(&back, "-edge");
+    assert_eq!((&edge["username"], &edge["host"]), (&json!("CORP\\jan"), &json!("2001:db8::1")));
+    assert!(back["folders"].as_array().unwrap().iter().any(|f| f["name"] == "DC/1" && f["parentId"].is_null()), "{back:?}");
+    assert_eq!((&by_name(&back, "shell")["shell"], &by_name(&back, "shell")["shellArgs"]), (&json!("/bin/zsh"), &json!("-l")));
+}
+
+/// A host from a file that could not be one is left out, and said so.
+#[test]
+fn imports_check_hosts() {
+    let csv = "name,host\ngood,10.0.0.1\nbad,srv;calc\noption,-oProxyCommand=calc\n";
+    let r = parse_import("csv", csv.as_bytes(), None).unwrap();
+    assert_eq!(sessions(&r).len(), 1);
+    assert_eq!((&r["stats"]["imported"], &r["stats"]["skipped"]["invalid host name"]), (&json!(1), &json!(2)));
 }
 
 #[test]

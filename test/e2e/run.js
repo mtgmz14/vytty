@@ -16,7 +16,7 @@ const { spawn, spawnSync } = require('child_process');
 const { Server } = require('ssh2');
 
 const root = path.join(__dirname, '..', '..');
-const exe = path.join(root, 'target', 'debug', process.platform === 'win32' ? 'vytty.exe' : 'vytty');
+const exe = process.env.VYTTY_EXE || path.join(root, 'target', 'debug', process.platform === 'win32' ? 'vytty.exe' : 'vytty');
 const out = path.join(__dirname, 'out');
 fs.mkdirSync(out, { recursive: true });
 
@@ -84,6 +84,13 @@ function netboxServer() {
   clearTimeout(timer);
   ssh.close();
   nb.close();
+  // A second start, whose page hangs: it must close by its close button.
+  const hung = await new Promise((resolve) => {
+    const c = spawn(exe, [], { env: { ...env, VYTTY_DATA_DIR: path.join(work, 'hang'), VYTTY_E2E: path.join(__dirname, 'hang.js') }, stdio: ['ignore', 'inherit', 'inherit'] });
+    const t0 = Date.now();
+    const kill = setTimeout(() => c.kill('SIGKILL'), 40000);
+    c.on('exit', (exit, sig) => { clearTimeout(kill); console.log(`[e2e] the app with a hung page exited with ${exit === null ? sig : exit} after ${Date.now() - t0} ms`); resolve(exit === 0); });
+  });
   // The window's size and position were saved for the next start.
   let winState = null;
   try { winState = JSON.parse(fs.readFileSync(path.join(work, 'data', 'window-state.json'), 'utf8')); } catch { /* checked below */ }
@@ -95,5 +102,6 @@ function netboxServer() {
     console.error(`[e2e] ${pageErrors.length} error(s) in the page`);
     process.exit(1);
   }
-  process.exit(winOk ? code : 1);
+  if (!hung) console.error('[e2e] a window whose page hangs could not be closed');
+  process.exit(winOk && hung ? code : 1);
 })();

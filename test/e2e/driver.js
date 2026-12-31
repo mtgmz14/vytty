@@ -21,6 +21,13 @@
     if (ja !== jb) throw new Error(`${msg || 'not equal'}: ${ja} !== ${jb}`);
   };
   const ok = (v, msg) => { if (!v) throw new Error(msg || 'assertion failed'); };
+  // The main button of the dialog on top. A dialog that came by itself ignores
+  // clicks for a moment, so this waits like a person does.
+  const press = async () => {
+    const box = [...document.querySelectorAll('.modal')].pop();
+    await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+    box.querySelector('.modal-footer .btn.primary').click();
+  };
   const termHas = (text) => {
     const b = App.active && App.active.term && App.active.term.buffer.active;
     if (!b) return false;
@@ -143,10 +150,15 @@
     await until(() => document.querySelector('.modal') && /host key/i.test(document.querySelector('.modal h2').textContent), 'the host key dialog');
     checkAlignment('host key dialog');
     await shot('02-hostkey');
-    document.querySelector('.modal .btn.primary').click();
+    await press();
     await until(() => document.querySelector('.modal input[type=password]'), 'the password dialog');
-    document.querySelector('.modal input[type=password]').value = 'e2e-pass';
+    // Clicks and Enter meant for what was there before do not answer it.
     document.querySelector('.modal .btn.primary').click();
+    document.querySelector('.modal input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await wait(50);
+    ok(document.querySelector('.modal input[type=password]'), 'the password dialog waits a moment');
+    document.querySelector('.modal input[type=password]').value = 'e2e-pass';
+    await press();
     await until(() => App.active && App.active.state === 'connected', 'the SSH connection');
     await until(() => termHas('E2E-SW1#'), 'the device prompt');
     // Auto: the device prompt adds the network rules; the local shell stays general.
@@ -549,6 +561,41 @@
         App.Split.unsplit(tB);
         await wait(200);
         ok(App.active === tB && !App.Split.dir, 'back to the SSH tab alone');
+
+        // A narrower terminal and back again: the text in it is the same.
+        tA.activate();
+        await wait(300);
+        const lines = () => {
+          const b = tA.term.buffer.active;
+          const out = [];
+          for (let i = 0; i < b.length; i++) {
+            const line = b.getLine(i);
+            const text = line.translateToString(true);
+            if (line.isWrapped && out.length) out[out.length - 1] += text; else out.push(text);
+          }
+          return out.map((x) => x.trimEnd()).filter((x) => /^row-\d+ x+$|^vytty-e2e-42$|^\[Vytty /.test(x));
+        };
+        tA.send(E.platform === 'win32'
+          ? '1..12 | ForEach-Object { "row-$_ " + ("x" * 90) }\r'
+          : 'i=1; while [ $i -le 12 ]; do echo "row-$i $(printf %090d 0 | tr 0 x)"; i=$((i+1)); done\r');
+        await until(() => lines().some((x) => x.startsWith('row-12 ')), 'twelve long lines');
+        await wait(300);
+        const before = lines();
+        eq(before.filter((x) => x.startsWith('row-')).map((x) => x.length), Array.from({ length: 12 }, (_, i) => `row-${i + 1} `.length + 90), 'the lines before the split');
+        App.Split.split(tB, 'right');
+        await wait(400);
+        ok(tA.term.cols < 90, `narrow enough to wrap: ${tA.term.cols} columns`);
+        App.Split.unsplit(tA);
+        await wait(800);
+        eq(lines(), before, 'the text after a split and back');
+        tB.activate();
+        await wait(150);
+
+        // A menu finds an entry by typing.
+        window.UI.contextMenu(100, 100, ['alpha', 'Lab / Core', 'Lab / Edge'].map((label) => ({ label, action: () => {} })));
+        for (const key of 'lab / e') document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+        eq(document.activeElement.textContent, 'Lab / Edge', 'typing in a menu');
+        window.UI.closeMenu();
       } finally {
         vytty.conn.resize = realResize;
       }
@@ -585,6 +632,7 @@
     eq([locInput.value, nameInput.value], [App.info.data.location, App.info.data.name], 'current data folder');
     [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'Use default').click();
     eq([locInput.value, nameInput.value], [App.info.data.defaultLocation, 'Vytty'], 'default data folder');
+    await wait(50);
     [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'OK').click();
     await until(() => !dlg.querySelector('.notice.danger').classList.contains('hidden'), 'the refusal');
     eq(dlg.querySelector('.notice.danger').textContent, 'Set by VYTTY_DATA_DIR', 'refusal');
@@ -679,6 +727,10 @@
       submit(box);
       await until(() => document.querySelector('.modal:last-child input[type=password]'), 'export password prompt');
       box = document.querySelector('.modal:last-child');
+      box.querySelector('input[type=password]').value = 'wrong';
+      submit(box);
+      await until(() => /Wrong export password/.test(box.querySelector('.notice').textContent), 'the refused password', 20000);
+      eq(App.tree.sessions.length, count, 'nothing imported with a wrong password');
       box.querySelector('input[type=password]').value = 'export-pw';
       submit(box);
       await until(async () => (await vytty.sessions.get()).sessions.length === 2 * count, 'sessions added');
@@ -692,6 +744,66 @@
       eq([App.active.term.options.fontSize, (await vytty.settings.get()).fontSize], [originalSize, originalSize], 'live and saved terminal preferences');
       document.querySelector('.modal')._close(null);
       await settings;
+    }
+
+    step = 'clicking faster than Vytty works';
+    {
+      // Two terminals side by side that both want the focus used to take turns
+      // for ever: the window went grey and nothing worked any more.
+      const [tA, tB] = App.tabs;
+      App.Split.split(tB, 'right');
+      await wait(200);
+      let changes = 0;
+      const off = App.on('tab-changed', () => { changes++; });
+      for (let i = 0; i < 40; i++) (i % 2 ? tA : tB).activate();
+      await wait(300);
+      const settled = changes;
+      await wait(500);
+      eq(changes, settled, 'the focus comes to rest');
+      if (typeof off === 'function') off();
+      App.Split.unsplit(tB);
+
+      // Random clicks on everything that is not a way out of the test, with
+      // menus and dialogs in all states; the same ones in every run.
+      let seed = 20;
+      const rnd = (n) => { seed = (seed * 48271) % 2147483647; return Math.floor((seed / 2147483647) * n); };
+      const skip = /close|quit|exit|delete|remove|trash|update|folder|browse|export|import|save|open|lock|vault|forget|clear|reset|default|log/i;
+      const before = { tabs: App.tabs.length, sessions: App.tree.sessions.length, settings: JSON.stringify(App.settings), tree: JSON.stringify(App.tree) };
+      let worst = 0;
+      for (let round = 0; round < 60; round++) {
+        const all = [...document.querySelectorAll('button, .tree-row, .tab, .menu-item, #terminals, .side-tab')].filter((n) => n.offsetParent !== null && !n.closest('[inert]') && !skip.test(`${n.title} ${n.textContent} ${n.id}`));
+        if (!all.length) { UI.closeMenu(); for (const m of [...document.querySelectorAll('.modal')].reverse()) m._close(null); continue; }
+        const n = all[rnd(all.length)];
+        const r = n.getBoundingClientRect();
+        const at = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+        const burst = 1 + rnd(4);
+        const t0 = performance.now();
+        for (let k = 0; k < burst; k++) {
+          for (const type of ['mousedown', 'mouseup', 'click']) n.dispatchEvent(new MouseEvent(type, { ...at, button: 0, detail: k + 1 }));
+        }
+        if (rnd(3) === 0) n.dispatchEvent(new MouseEvent('contextmenu', { ...at, button: 2 }));
+        if (rnd(4) === 0) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await wait(rnd(3) * 10);
+        const took = performance.now() - t0;
+        if (took > 400) log(`fast clicks: ${Math.round(took)} ms after ${burst} on "${(n.title || n.textContent || n.id).slice(0, 40)}"`);
+        worst = Math.max(worst, took);
+      }
+      UI.closeMenu();
+      for (let k = 0; k < 20 && document.querySelector('.modal'); k++) { for (const m of [...document.querySelectorAll('.modal')].reverse()) m._close(null); await wait(50); }
+      await wait(200);
+      ok(!document.querySelector('#overlay').classList.contains('show') && !document.querySelector('#main').inert && !document.body.classList.contains('modal-open'), 'nothing covers the window after the clicks');
+      ok(worst < 1500, `the window answered all the time (longest wait ${Math.round(worst)} ms)`);
+      for (const t of App.tabs.slice(before.tabs)) t.close(true);
+      App.settings = JSON.parse(before.settings);
+      App.tree = JSON.parse(before.tree);
+      await App.saveSettings();
+      await App.saveTree();
+      App.applyTheme();
+      tB.activate();
+      await wait(200);
+      tB.send('still-here\r');
+      await until(() => termHas('still-here'), 'a terminal that still works');
+      log(`fast clicks: longest wait ${Math.round(worst)} ms`);
     }
 
     step = 'icon alignment';

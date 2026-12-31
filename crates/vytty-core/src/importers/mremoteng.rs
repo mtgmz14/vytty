@@ -21,6 +21,10 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_PASSWORD: &str = "mR3m";
 
+/// mRemoteNG itself allows up to 50 000; a damaged file could keep the import
+/// busy for hours.
+const MAX_ITERATIONS: u32 = 1_000_000;
+
 type Aes256Gcm16 = aes_gcm::AesGcm<aes::Aes256, U16>;
 
 fn derive(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
@@ -83,7 +87,7 @@ impl Decryptor {
         let gcm = root.attr_or_empty("BlockCipherMode").to_lowercase().contains("gcm")
             || root.attr_or_empty("EncryptionEngine").to_lowercase().contains("aes");
         let it = root.attr_or_empty("KdfIterations").trim().parse::<u32>().unwrap_or(0);
-        Decryptor { gcm, iterations: if it == 0 { 1000 } else { it }, password: password.to_string() }
+        Decryptor { gcm, iterations: if it == 0 { 1000 } else { it.min(MAX_ITERATIONS) }, password: password.to_string() }
     }
     fn dec(&self, b64: &str) -> Option<String> {
         if b64.is_empty() {
@@ -138,18 +142,22 @@ pub fn parse(input: &[u8], password: Option<&str>) -> Result<Obj> {
     struct Inherit {
         username: String,
         password: String,
+        tunnel: String,
     }
+    /// Session id and name of the connection it is tunnelled through.
+    type Tunnels = Vec<(String, String)>;
     #[allow(clippy::too_many_arguments)]
-    fn walk(tree: &mut TreeBuilder, node: &Node, segments: &[String], inh: &Inherit, dec: &Decryptor, use_pw: bool, passwords: &mut u64) {
+    fn walk(tree: &mut TreeBuilder, node: &Node, segments: &[String], inh: &Inherit, dec: &Decryptor, use_pw: bool, passwords: &mut u64, tunnels: &mut Tunnels) {
         for n in node.children.iter().filter(|c| c.local_name() == "Node") {
             let a = |k: &str| n.attr_or_empty(k).to_string();
             let user = if is_true(&a("InheritUsername")) { inh.username.clone() } else { a("Username") };
             let enc_pw = if is_true(&a("InheritPassword")) { inh.password.clone() } else { a("Password") };
+            let tunnel = if is_true(&a("InheritSSHTunnelConnectionName")) { inh.tunnel.clone() } else { a("SSHTunnelConnectionName") };
             if a("Type").eq_ignore_ascii_case("container") {
                 let mut next = segments.to_vec();
                 let name = a("Name");
                 next.push(if name.is_empty() { "Folder".into() } else { name });
-                walk(tree, n, &next, &Inherit { username: user, password: enc_pw }, dec, use_pw, passwords);
+                walk(tree, n, &next, &Inherit { username: user, password: enc_pw, tunnel }, dec, use_pw, passwords, tunnels);
                 continue;
             }
             if !a("Type").eq_ignore_ascii_case("connection") {
@@ -183,6 +191,9 @@ pub fn parse(input: &[u8], password: Option<&str>) -> Result<Obj> {
                 s.insert("autoLogin".into(), json!(true));
             }
             let id = tree.add(s, &label);
+            if !tunnel.trim().is_empty() {
+                tunnels.push((id.clone(), tunnel));
+            }
             if use_pw && !enc_pw.is_empty() {
                 if let Some(plain) = dec.dec(&enc_pw).filter(|p| !p.is_empty()) {
                     tree.secrets.insert(id, json!({ "password": plain }));
@@ -191,7 +202,20 @@ pub fn parse(input: &[u8], password: Option<&str>) -> Result<Obj> {
             }
         }
     }
-    walk(&mut tree, &root, &[], &Inherit { username: String::new(), password: String::new() }, &dec, pw.is_some(), &mut passwords);
+    let mut tunnels: Tunnels = vec![];
+    walk(&mut tree, &root, &[], &Inherit { username: String::new(), password: String::new(), tunnel: String::new() }, &dec, pw.is_some(), &mut passwords, &mut tunnels);
+    let text = |o: &Obj, k: &str| crate::util::s(o.get(k));
+    for (id, through) in tunnels {
+        let jump = tree.sessions.iter().find(|s| text(s, "name") == through && text(s, "protocol") == "ssh" && text(s, "id") != id).map(|s| text(s, "id"));
+        let Some(s) = tree.session_mut(&id) else { continue };
+        let name = text(s, "name");
+        match jump.filter(|_| text(s, "protocol") == "ssh") {
+            Some(j) => {
+                s.insert("jumpId".into(), json!(j));
+            }
+            None => tree.notes.push(format!("{name}: the SSH tunnel \"{through}\" left out")),
+        }
+    }
     let protected = tree.notes.iter().any(|n| n == "protected");
     let mut res = tree.result();
     if let Some(Value::Object(stats)) = res.get_mut("stats") {
@@ -199,4 +223,31 @@ pub fn parse(input: &[u8], password: Option<&str>) -> Result<Obj> {
     }
     res.insert("protected".into(), json!(protected));
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnels_become_jump_hosts() {
+        let r = parse(
+            br#"<mrng:Connections ConfVersion="2.6" KdfIterations="4000000000"><Node Name="dc" Type="Container" SSHTunnelConnectionName="gate">
+            <Node Name="sw1" Type="Connection" Protocol="SSH2" Hostname="10.0.0.1" Port="22" InheritSSHTunnelConnectionName="true"/>
+            <Node Name="sw2" Type="Connection" Protocol="SSH2" Hostname="10.0.0.2" Port="22" SSHTunnelConnectionName="gone"/></Node>
+            <Node Name="gate" Type="Connection" Protocol="SSH2" Hostname="gate.example.com" Port="22"/></mrng:Connections>"#,
+            None,
+        )
+        .unwrap();
+        let of = |name: &str| r["sessions"].as_array().unwrap().iter().find(|s| s["name"] == json!(name)).unwrap().clone();
+        assert_eq!(of("sw1")["jumpId"], of("gate")["id"]);
+        assert!(of("sw2").get("jumpId").is_none());
+        assert_eq!(r["warnings"], json!(["sw2: the SSH tunnel \"gone\" left out"]));
+    }
+
+    #[test]
+    fn iterations_have_a_limit() {
+        let root = parse_xml(r#"<Connections KdfIterations="4000000000"/>"#).children.remove(0);
+        assert_eq!(Decryptor::new(&root, "x").iterations, MAX_ITERATIONS);
+    }
 }

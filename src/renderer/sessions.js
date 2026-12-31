@@ -1,24 +1,32 @@
 'use strict';
 // Session tree (sidebar), session editor and quick connect.
 (() => {
-  const { el, help, $, icon, modal, confirmBox, inputBox, contextMenu, toast, uid } = UI;
+  const { el, pressable, choices, choose, help, $, icon, modal, confirmBox, inputBox, contextMenu, toast, uid } = UI;
 
-  const PROTOCOLS = {
+  const PROTOCOLS = Object.assign(Object.create(null), {
     ssh: { label: 'SSH', icon: 'server', port: 22 },
     telnet: { label: 'Telnet', icon: 'plug', port: 23 },
     serial: { label: 'Serial', icon: 'cable' },
     local: { label: 'Local shell', icon: 'terminal' },
-  };
+  });
   const COLORS = ['', '#ff6b7a', '#f5a35b', '#f5c46b', '#4fd18b', '#5fd4e8', '#6c8cff', '#c792ea', '#ff79c6', '#9aa3b5'];
   const BAUDS = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
+  // Names as people sort them: web-2 before web-10.
+  const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const sorted = (list) => list.slice().sort((a, b) => byName.compare(a.name, b.name));
+
   // Multi-selection: click selects one, Ctrl+click toggles, Shift+click selects a range.
+  // `rows` is what the tree shows, top to bottom; only those in view are drawn.
   const selected = new Set();
+  let rows = []; // { key, session | folder, depth, sub, count, open }
+  let current = null; // key of the row the keyboard is on
   let anchorId = null;
   let filter = '';
   const selectedSessions = () => App.tree.sessions.filter((s) => selected.has(s.id));
-  const visibleSessionIds = () => [...document.querySelectorAll('#panel-sessions .tree-row[data-session]')].map((r) => r.dataset.session);
+  const visibleSessionIds = () => rows.filter((r) => r.session).map((r) => r.session.id);
   function selectRow(id, e) {
+    current = `s:${id}`;
     if (e && e.shiftKey && anchorId) {
       const ids = visibleSessionIds();
       const [a, b] = [ids.indexOf(anchorId), ids.indexOf(id)].sort((x, y) => x - y);
@@ -37,12 +45,30 @@
     paintSelection();
   }
   function paintSelection() {
-    for (const r of document.querySelectorAll('#panel-sessions .tree-row[data-session]')) r.classList.toggle('selected', selected.has(r.dataset.session));
+    for (const [key, r] of drawn) {
+      const on = key.startsWith('s:') && selected.has(key.slice(2));
+      r.classList.toggle('selected', on);
+      if (key.startsWith('s:')) r.setAttribute('aria-selected', String(on));
+      r.classList.toggle('current', key === current);
+    }
+    const at = drawn.get(current);
+    if (at) scroller.setAttribute('aria-activedescendant', at.id); else scroller.removeAttribute('aria-activedescendant');
   }
   const collapsed = new Set((() => { try { return JSON.parse(localStorage.getItem('vytty.collapsed') || '[]'); } catch { return []; } })());
   // Sessions from older or imported files may carry a protocol Vytty does not know.
   const protoOf = (s) => PROTOCOLS[s.protocol] || PROTOCOLS.ssh;
   const saveCollapsed = () => { try { localStorage.setItem('vytty.collapsed', JSON.stringify([...collapsed])); } catch { /* ignore */ } };
+  function toggleFolder(f, open = collapsed.has(f.id)) {
+    if (open) collapsed.delete(f.id); else collapsed.add(f.id);
+    saveCollapsed();
+    current = `f:${f.id}`;
+    renderTree();
+  }
+  // Open the folders a session is in.
+  function reveal(s) {
+    for (let f = App.folder(s.folderId), n = 0; f && n < 100; f = App.folder(f.parentId), n++) collapsed.delete(f.id);
+    saveCollapsed();
+  }
 
   const subtitle = (s) => {
     if (s.protocol === 'serial') return `${s.serialPath || ''} ${s.baudRate || ''}`;
@@ -51,68 +77,114 @@
   };
 
   // ------------------------------------------------------------- tree
-  function renderTree() {
-    const panel = $('#panel-sessions');
-    const scroll = panel.querySelector('.panel-scroll');
+  let scroller = null;
+  let listEl = null;
+  let drawn = new Map(); // key -> its element
+  let range = '';
+
+  function buildRows() {
     const { folders, sessions } = App.tree;
-    scroll.replaceChildren();
-
-    if (!sessions.length && !folders.length) {
-      scroll.append(el('div.panel-empty', 'No saved sessions yet.', el('br'), el('button.btn.small.primary', { on: { click: () => App.emit('new-session') } }, icon('plus', 14), 'New session')));
-      return;
-    }
-
     if (filter) {
       const q = filter.toLowerCase();
-      const hits = sessions.filter((s) => [s.name, s.host, s.username, s.serialPath, App.folderPath(s.folderId), s.notes].some((v) => v && String(v).toLowerCase().includes(q)));
-      if (!hits.length) scroll.append(el('div.panel-empty', { text: 'No matches.' }));
-      for (const s of hits) scroll.append(sessionRow(s, App.folderPath(s.folderId)));
-      return;
+      const paths = App.folderPaths();
+      const has = (v) => v && String(v).toLowerCase().includes(q);
+      return sessions.filter((s) => has(s.name) || has(s.host) || has(s.username) || has(s.serialPath) || has(paths.get(s.folderId)) || has(s.notes))
+        .map((s) => ({ key: `s:${s.id}`, session: s, depth: 0, sub: paths.get(s.folderId) }));
     }
-
-    const build = (parentId) => {
-      const frag = [];
-      const fs = folders.filter((f) => (f.parentId || null) === parentId).sort((a, b) => a.name.localeCompare(b.name));
-      for (const f of fs) {
-        const open = !collapsed.has(f.id);
-        const count = sessions.filter((s) => s.folderId === f.id).length;
-        const row = el('div.tree-row.folder', {
-          draggable: true,
-          dataset: { folder: f.id },
-          on: {
-            click: () => { if (open) collapsed.add(f.id); else collapsed.delete(f.id); saveCollapsed(); renderTree(); },
-            contextmenu: (e) => { e.preventDefault(); folderMenu(e.clientX, e.clientY, f); },
-            dragstart: (e) => e.dataTransfer.setData('text/vytty-folder', f.id),
-          },
-        }, el(`span.caret${open ? '.open' : ''}`, icon('chevron', 12)), icon(open ? 'folderOpen' : 'folder', 15), el('span.name', { text: f.name }), el('span.count', { text: count || '' }));
-        dropTarget(row, f.id);
-        frag.push(row);
-        if (open) {
-          const kids = build(f.id);
-          if (kids.length) frag.push(el('div.tree-children', kids));
-        }
-      }
-      const ss = sessions.filter((s) => (s.folderId || null) === parentId).sort((a, b) => a.name.localeCompare(b.name));
-      for (const s of ss) frag.push(sessionRow(s));
-      return frag;
+    const group = (list, key) => {
+      const m = new Map();
+      for (const x of list) { const k = x[key] || null; if (m.has(k)) m.get(k).push(x); else m.set(k, [x]); }
+      return m;
     };
-    scroll.append(...build(null));
+    const subfolders = group(folders, 'parentId');
+    const inside = group(sessions, 'folderId');
+    const out = [];
+    const add = (parent, depth) => {
+      for (const f of sorted(subfolders.get(parent) || [])) {
+        const open = !collapsed.has(f.id);
+        out.push({ key: `f:${f.id}`, folder: f, depth, open, count: (inside.get(f.id) || []).length });
+        if (open && depth < 100) add(f.id, depth + 1);
+      }
+      for (const s of sorted(inside.get(parent) || [])) out.push({ key: `s:${s.id}`, session: s, depth });
+    };
+    add(null, 0);
+    return out;
+  }
+
+  function renderTree() {
+    rows = buildRows();
+    // What cannot be seen is not selected: Delete means what is on screen.
+    const visible = new Set(visibleSessionIds());
+    for (const id of [...selected]) if (!visible.has(id)) selected.delete(id);
+    if (!rows.some((r) => r.key === current)) current = null;
+    drawn = new Map();
+    range = '';
+    if (!App.tree.sessions.length && !App.tree.folders.length) {
+      listEl.style.padding = '';
+      listEl.replaceChildren(el('div.panel-empty', 'No saved sessions yet.', el('br'), el('button.btn.small.primary', { on: { click: () => App.emit('new-session') } }, icon('plus', 14), 'New session')));
+    } else if (!rows.length) {
+      listEl.style.padding = '';
+      listEl.replaceChildren(el('div.panel-empty', { text: 'No matches.' }));
+    } else paintRows();
+  }
+
+  const rowHeight = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--row-h')) || 24;
+
+  // Draws the rows in view and a few around them. The others are only space.
+  function paintRows() {
+    if (!rows.length) return;
+    const h = rowHeight();
+    const view = scroller.clientHeight || 800;
+    const from = Math.max(0, Math.min(rows.length - 1, Math.floor(scroller.scrollTop / h)) - 15);
+    const to = Math.min(rows.length, Math.ceil((scroller.scrollTop + view) / h) + 15);
+    const now = `${from}-${to}-${h}`;
+    if (now === range) return;
+    range = now;
+    const next = new Map();
+    for (const r of rows.slice(from, to)) next.set(r.key, drawn.get(r.key) || rowNode(r));
+    drawn = next;
+    listEl.style.padding = `${from * h}px 0 ${(rows.length - to) * h}px`;
+    // A row that stays is not taken out: it may be the one being dragged.
+    for (const n of [...listEl.children]) if (drawn.get(n._key) !== n) n.remove();
+    let at = listEl.firstChild;
+    for (const n of drawn.values()) { if (n === at) at = at.nextSibling; else listEl.insertBefore(n, at); }
+    paintSelection();
+  }
+
+  function rowNode(r) {
+    const node = r.folder ? folderRow(r) : sessionRow(r.session, r.sub);
+    node._key = r.key;
+    node.id = `row-${r.key.slice(0, 1)}-${r.key.slice(2)}`;
+    node.setAttribute('role', 'treeitem');
+    node.setAttribute('aria-level', String(r.depth + 1));
+    if (r.depth) { node.style.setProperty('--depth', r.depth); node.classList.add('nested'); }
+    return node;
+  }
+
+  function folderRow({ folder: f, open, count }) {
+    const row = el('div.tree-row.folder', {
+      draggable: true,
+      dataset: { folder: f.id },
+      'aria-expanded': String(open),
+      on: {
+        click: () => toggleFolder(f),
+        contextmenu: (e) => { e.preventDefault(); current = `f:${f.id}`; paintSelection(); folderMenu(e.clientX, e.clientY, f); },
+        dragstart: (e) => e.dataTransfer.setData('text/vytty-folder', f.id),
+      },
+    }, el(`span.caret${open ? '.open' : ''}`, icon('chevron', 12)), icon(open ? 'folderOpen' : 'folder', 15), el('span.name', { text: f.name }), el('span.count', { text: count || '' }));
+    dropTarget(row, f.id);
+    return row;
   }
 
   function sessionRow(s, sub) {
-    const row = el(`div.tree-row${selected.has(s.id) ? '.selected' : ''}`, {
+    return el('div.tree-row', {
       draggable: true,
       title: `${s.name}\n${protoOf(s).label} ${subtitle(s)}${s.notes ? `\n\n${s.notes}` : ''}`,
       dataset: { session: s.id },
       on: {
         click: (e) => selectRow(s.id, e),
-        dblclick: (e) => { if (!e.ctrlKey && !e.shiftKey) App.emit('open-session', s); },
-        contextmenu: (e) => {
-          e.preventDefault();
-          if (!selected.has(s.id)) selectRow(s.id);
-          if (selected.size > 1) multiMenu(e.clientX, e.clientY, selectedSessions());
-          else sessionMenu(e.clientX, e.clientY, s);
-        },
+        dblclick: (e) => { if (!e.ctrlKey && !e.shiftKey) App.emit('open-session', App.session(s.id)); },
+        contextmenu: (e) => { e.preventDefault(); rowMenu(s, e.clientX, e.clientY); },
         dragstart: (e) => {
           const ids = selected.has(s.id) ? [...selected] : [s.id];
           e.dataTransfer.setData('text/vytty-session', ids.join(','));
@@ -123,7 +195,68 @@
     el('span.proto', icon(protoOf(s).icon, 14)),
     el('span.name', { text: s.name }),
     el('span.sub', { text: sub || subtitle(s) }));
-    return row;
+  }
+
+  function rowMenu(s, x, y) {
+    if (!selected.has(s.id)) selectRow(s.id);
+    if (selected.size > 1) multiMenu(x, y, selectedSessions());
+    else sessionMenu(x, y, s);
+  }
+
+  // The keyboard goes to row i (Shift: and selects up to it).
+  function goRow(i, e) {
+    const r = rows[Math.max(0, Math.min(rows.length - 1, i))];
+    if (!r) return;
+    const h = rowHeight();
+    const top = rows.indexOf(r) * h;
+    if (top < scroller.scrollTop) scroller.scrollTop = top;
+    else if (top + h > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = top + h - scroller.clientHeight;
+    paintRows();
+    if (r.session) selectRow(r.session.id, e && e.shiftKey ? { shiftKey: true } : null);
+    else { current = r.key; if (!e || !e.shiftKey) selected.clear(); paintSelection(); }
+  }
+
+  function treeKeys(e) {
+    const i = rows.findIndex((r) => r.key === current);
+    const r = rows[i];
+    const page = Math.max(1, Math.floor(scroller.clientHeight / rowHeight()) - 1);
+    const open = (list) => list.forEach((s) => App.emit('open-session', s));
+    const list = selectedSessions();
+    const keys = {
+      ArrowDown: () => goRow(i + 1, e),
+      ArrowUp: () => goRow(i < 0 ? rows.length - 1 : i - 1, e),
+      PageDown: () => goRow(i + page, e),
+      PageUp: () => goRow(i - page, e),
+      Home: () => goRow(0, e),
+      End: () => goRow(rows.length - 1, e),
+      ArrowRight: () => { if (r && r.folder) { if (!r.open) toggleFolder(r.folder, true); else goRow(i + 1); } },
+      ArrowLeft: () => {
+        if (!r) return;
+        if (r.folder && r.open) { toggleFolder(r.folder, false); return; }
+        for (let k = i - 1; k >= 0; k--) if (rows[k].depth < r.depth) { goRow(k); return; }
+      },
+      Enter: () => { if (r && r.folder && !list.length) toggleFolder(r.folder); else open(list); },
+      ' ': () => { if (!r) return; if (r.folder) toggleFolder(r.folder); else selectRow(r.session.id, { ctrlKey: true }); },
+      F2: () => { if (r && r.folder && !list.length) renameFolder(r.folder); else if (list.length === 1) renameSession(list[0]); },
+      Delete: () => { if (list.length) deleteSessions(list); else if (r && r.folder) deleteFolder(r.folder); },
+      Escape: () => { selected.clear(); paintSelection(); },
+      ContextMenu: () => {
+        const n = drawn.get(current);
+        if (!r || !n) return;
+        const b = n.getBoundingClientRect();
+        if (r.folder) folderMenu(b.left + 20, b.bottom, r.folder); else rowMenu(r.session, b.left + 20, b.bottom);
+      },
+    };
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      for (const id of visibleSessionIds()) selected.add(id);
+      paintSelection();
+      return;
+    }
+    const fn = e.ctrlKey || e.altKey || e.metaKey ? null : keys[e.key === 'F10' && e.shiftKey ? 'ContextMenu' : e.key];
+    if (!fn) return;
+    e.preventDefault();
+    fn();
   }
 
   function dropTarget(node, folderId) {
@@ -145,8 +278,8 @@
       if (fid && fid !== folderId) {
         // refuse to move a folder into its own descendant
         let p = App.folder(folderId);
-        while (p) { if (p.id === fid) return; p = App.folder(p.parentId); }
-        App.folder(fid).parentId = folderId;
+        for (let n = 0; p && n < 100; n++) { if (p.id === fid) return; p = App.folder(p.parentId); }
+        if (App.folder(fid)) App.folder(fid).parentId = folderId;
       }
       App.saveTree();
     });
@@ -202,10 +335,18 @@
     toast(`${list.length} session${list.length > 1 ? 's' : ''} → ${cred.name}`, 'ok');
   }
 
+  // Sessions that connect through one of these and are not deleted themselves.
+  function throughText(ids) {
+    const users = App.tree.sessions.filter((s) => s.jumpId && ids.has(s.jumpId) && !ids.has(s.id));
+    if (!users.length) return '';
+    const names = users.slice(0, 8).map((s) => s.name).join(', ') + (users.length > 8 ? ', …' : '');
+    return `\n\n${App.count(users.length, 'session connects', 'sessions connect')} through ${ids.size === 1 ? 'it' : 'them'} (jump host) and will not work until another one is chosen: ${names}`;
+  }
+
   async function deleteSessions(list) {
     if (list.length === 1) return deleteSession(list[0]);
-    if (!(await confirmBox('Delete sessions', `Delete ${list.length} sessions and their stored passwords?`, { okLabel: `Delete ${list.length}`, danger: true }))) return;
     const ids = new Set(list.map((s) => s.id));
+    if (!(await confirmBox('Delete sessions', `Delete ${list.length} sessions and their stored passwords?${throughText(ids)}`, { okLabel: `Delete ${list.length}`, danger: true }))) return;
     App.tree.sessions = App.tree.sessions.filter((x) => !ids.has(x.id));
     for (const id of ids) { selected.delete(id); try { await vytty.vault.remove(id); } catch { /* ignore */ } }
     await App.saveTree();
@@ -219,19 +360,23 @@
       '-',
       { label: 'New session here…', icon: 'plus', action: () => editSession(null, { folderId: f.id }) },
       { label: 'New subfolder…', icon: 'folderPlus', action: () => newFolder(f.id) },
-      { label: 'Rename…', icon: 'edit', action: async () => {
-        const r = await inputBox('Rename folder', 'Name', { value: f.name });
-        if (r && r.value.trim()) { f.name = r.value.trim(); App.saveTree(); }
-      } },
+      { label: 'Rename…', icon: 'edit', action: () => renameFolder(f) },
       '-',
-      { label: 'Delete folder', icon: 'trash', danger: true, action: async () => {
-        if (!(await confirmBox('Delete folder', `Delete "${f.name}"? Sessions and subfolders inside are moved to the parent folder.`, { okLabel: 'Delete', danger: true }))) return;
-        for (const s of App.tree.sessions) if (s.folderId === f.id) s.folderId = f.parentId || null;
-        for (const c of App.tree.folders) if (c.parentId === f.id) c.parentId = f.parentId || null;
-        App.tree.folders = App.tree.folders.filter((x) => x.id !== f.id);
-        App.saveTree();
-      } },
+      { label: 'Delete folder', icon: 'trash', danger: true, action: () => deleteFolder(f) },
     ]);
+  }
+
+  async function renameFolder(f) {
+    const r = await inputBox('Rename folder', 'Name', { value: f.name });
+    if (r && r.value.trim()) { f.name = r.value.trim(); App.saveTree(); }
+  }
+
+  async function deleteFolder(f) {
+    if (!(await confirmBox('Delete folder', `Delete "${f.name}"? Sessions and subfolders inside are moved to the parent folder.`, { okLabel: 'Delete', danger: true }))) return;
+    for (const s of App.tree.sessions) if (s.folderId === f.id) s.folderId = f.parentId || null;
+    for (const c of App.tree.folders) if (c.parentId === f.id) c.parentId = f.parentId || null;
+    App.tree.folders = App.tree.folders.filter((x) => x.id !== f.id);
+    App.saveTree();
   }
 
   async function newFolder(parentId = null) {
@@ -249,32 +394,38 @@
 
   async function duplicateSession(s) {
     const copy = { ...JSON.parse(JSON.stringify(s)), id: uid(), name: `${s.name} (copy)`, lastUsed: 0 };
+    delete copy.source; // the copy is the user's own, NetBox does not update it
     App.tree.sessions.push(copy);
     if (App.vault.unlocked) {
       try { const sec = await vytty.vault.get(s.id); if (Object.keys(sec).length) await vytty.vault.set(copy.id, sec); } catch { /* ignore */ }
     }
-    selected.clear(); selected.add(copy.id); anchorId = copy.id;
-    App.saveTree();
+    reveal(copy);
+    await App.saveTree();
+    selectRow(copy.id);
   }
 
   async function deleteSession(s) {
-    if (!(await confirmBox('Delete session', `Delete "${s.name}" and its stored credentials?`, { okLabel: 'Delete', danger: true }))) return;
+    if (!(await confirmBox('Delete session', `Delete "${s.name}" and its stored credentials?${throughText(new Set([s.id]))}`, { okLabel: 'Delete', danger: true }))) return;
     App.tree.sessions = App.tree.sessions.filter((x) => x.id !== s.id);
     try { await vytty.vault.remove(s.id); } catch { /* ignore */ }
     App.saveTree();
   }
 
   // ----------------------------------------------------------- editor
+  const portOk = (v) => /^\d{1,5}$/.test(String(v).trim()) && Number(v) >= 1 && Number(v) <= 65535;
+
   async function editSession(existing, defaults = {}) {
     const isNew = !existing;
     const s = existing ? JSON.parse(JSON.stringify(existing)) : {
       id: uid(), name: '', protocol: 'ssh', host: '', port: 22, username: '', folderId: null,
-      highlight: 'auto', color: '', logging: true, forwards: [], baudRate: 9600, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none',
+      highlight: App.settings.highlight.defaultProfile, color: '', logging: true, forwards: [], baudRate: 9600, dataBits: 8, parity: 'none', stopBits: 1, flowControl: 'none',
       ...defaults,
     };
     if (!PROTOCOLS[s.protocol]) s.protocol = 'ssh';
+    // The passwords are only changed when they could be seen here.
+    const vaultLocked = !App.vault.unlocked;
     let secret = {};
-    if (!isNew && App.vault.unlocked) { try { secret = await vytty.vault.get(s.id); } catch { /* ignore */ } }
+    if (!isNew && !vaultLocked) { try { secret = await vytty.vault.get(s.id); } catch { /* ignore */ } }
 
     const f = {};
     const input = (key, props = {}) => (f[key] = el('input.input', { type: 'text', value: s[key] ?? '', spellcheck: false, ...props }));
@@ -283,25 +434,27 @@
     const check = (key, label, hint) => el('label.check', (f[key] = el('input', { type: 'checkbox', checked: !!s[key] })), el('span', { text: label }), hint ? help(hint) : null);
     const select = (key, options, value) => {
       const sel = el('select.input', options.map(([v, l]) => el('option', { value: v, text: l })));
-      sel.value = String(value ?? s[key] ?? '');
+      const v = String(value ?? s[key] ?? '');
+      if (v && !options.some(([o]) => String(o) === v)) sel.append(el('option', { value: v, text: `${v} (not supported)` }));
+      sel.value = v;
       return (f[key] = sel);
     };
 
     // protocol picker
-    const picker = el('div.proto-picker');
+    const picker = choices(el('div.proto-picker'), 'Protocol');
     const setProto = (p) => {
       const prevDefault = protoOf(s).port;
       s.protocol = p;
       if (f.port && (!f.port.value || Number(f.port.value) === prevDefault)) f.port.value = PROTOCOLS[p].port || '';
       for (const opt of picker.children) opt.classList.toggle('active', opt.dataset.p === p);
+      choose(picker, [...picker.children].find((opt) => opt.dataset.p === p));
       for (const node of body.querySelectorAll('[data-only]')) node.classList.toggle('hidden', !node.dataset.only.split(' ').includes(p));
     };
     for (const [p, def] of Object.entries(PROTOCOLS)) {
-      picker.append(el('div.proto-opt', { dataset: { p }, on: { click: () => setProto(p) } }, icon(def.icon, 18), def.label));
+      picker.append(pressable(el('div.proto-opt', { dataset: { p }, on: { click: () => setProto(p) } }, icon(def.icon, 18), def.label), 'radio'));
     }
 
     const folderOptions = [['', '(root)'], ...App.tree.folders.map((fo) => [fo.id, App.folderPath(fo.id)]).sort((a, b) => a[1].localeCompare(b[1]))];
-    const vaultLocked = !App.vault.unlocked;
     const pw = el('input.input', { type: 'password', value: secret.password || '', placeholder: vaultLocked ? 'Vault locked' : 'Stored encrypted in the vault', disabled: vaultLocked, autocomplete: 'new-password' });
     const pwToggle = el('button.icon-btn', { type: 'button', title: 'Show / hide', on: { click: () => { pw.type = pw.type === 'password' ? 'text' : 'password'; } } }, icon('key', 14));
     const passphrase = el('input.input', { type: 'password', value: secret.passphrase || '', placeholder: 'Only if the key is encrypted', disabled: vaultLocked, autocomplete: 'new-password' });
@@ -360,30 +513,46 @@
 
     // color
     let color = s.color || '';
-    const colors = el('div.colors', COLORS.map((c) => el(`div.color-swatch${c ? '' : '.none'}${c === color ? '.sel' : ''}`, {
+    const colors = choices(el('div.colors', (COLORS.includes(color) ? COLORS : [...COLORS, color]).map((c) => pressable(el(`div.color-swatch${c ? '' : '.none'}${c === color ? '.sel' : ''}`, {
       style: c ? { background: c } : {},
       title: c || 'No color',
-      on: { click: (e) => { color = c; for (const n of colors.children) n.classList.remove('sel'); e.currentTarget.classList.add('sel'); } },
-    })));
+      'aria-label': c || 'No color',
+      on: { click: (e) => { color = c; for (const n of colors.children) n.classList.remove('sel'); e.currentTarget.classList.add('sel'); choose(colors, e.currentTarget); } },
+    }), 'radio'))), 'Tab color');
+    choose(colors, colors.querySelector('.sel'));
 
     // port forwards
     const fwdBox = el('div');
     const addFwd = (fw = { type: 'L', listenPort: '', destHost: '', destPort: '' }) => {
       const type = el('select.input', [el('option', { value: 'L', text: 'Local' }), el('option', { value: 'D', text: 'SOCKS' })]);
       type.value = fw.type;
-      const lp = el('input.input', { type: 'text', value: fw.listenPort, placeholder: 'Local port' });
-      const dh = el('input.input', { type: 'text', value: fw.destHost || '', placeholder: 'Remote host' });
-      const dp = el('input.input', { type: 'text', value: fw.destPort || '', placeholder: 'Port', style: { width: '80px' } });
+      const text = (value, placeholder, title, cls = '') => el(`input.input${cls}`, { type: 'text', value: value || '', placeholder, title, 'aria-label': title, spellcheck: false });
+      const lh = text(fw.listenHost, '127.0.0.1', 'Listen on this address (0.0.0.0: reachable from other computers)');
+      const lp = text(fw.listenPort, 'Port', 'Local port', '.port');
+      const dh = text(fw.destHost, 'Remote host', 'Remote host');
+      const dp = text(fw.destPort, 'Port', 'Remote port', '.port');
       const sync = () => { dh.disabled = dp.disabled = type.value === 'D'; };
       type.addEventListener('change', sync);
       sync();
-      const row = el('div.fwd-row', type, lp, dh, dp, el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => row.remove() } }, icon('x', 14)));
-      row._get = () => ({ type: type.value, listenPort: Number(lp.value) || 0, destHost: dh.value.trim(), destPort: Number(dp.value) || 0 });
+      const row = el('div.fwd-row', type, lh, lp, dh, dp, el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => row.remove() } }, icon('x', 14)));
+      row._get = () => {
+        const out = { ...fw, type: type.value, listenPort: Number(lp.value) || 0, destHost: dh.value.trim(), destPort: Number(dp.value) || 0 };
+        if (lh.value.trim() || fw.listenHost !== undefined) out.listenHost = lh.value.trim();
+        return out;
+      };
+      row._empty = () => !lp.value.trim() && !dh.value.trim() && !dp.value.trim();
+      row._problem = () => {
+        if (row._empty()) return null;
+        if (!portOk(lp.value)) return [lp, 'Port forwarding: the local port must be between 1 and 65535'];
+        if (type.value === 'D') return null;
+        if (!dh.value.trim()) return [dh, 'Port forwarding: the remote host is missing'];
+        return portOk(dp.value) ? null : [dp, 'Port forwarding: the remote port must be between 1 and 65535'];
+      };
       fwdBox.append(row);
     };
     (s.forwards || []).forEach(addFwd);
 
-    const hlSel = select('highlight', Object.entries(VyttyHighlight.PROFILES), s.highlight || 'auto');
+    const hlSel = select('highlight', Object.entries(VyttyHighlight.PROFILES), s.highlight || App.settings.highlight.defaultProfile);
 
     const tabs = ['General', 'Terminal', 'Advanced'];
     const panes = {};
@@ -415,8 +584,8 @@
         el('div.field-row', field('Port', el('div.with-btn', serialSel, el('button.btn', { type: 'button', on: { click: refreshPorts } }, 'Refresh'))), field('Baud rate', baud, null, '.narrow')),
         el('div.field-row',
           field('Data bits', select('dataBits', [['8', '8'], ['7', '7'], ['6', '6'], ['5', '5']], s.dataBits || 8)),
-          field('Parity', select('parity', [['none', 'None'], ['even', 'Even'], ['odd', 'Odd'], ['mark', 'Mark'], ['space', 'Space']], s.parity || 'none')),
-          field('Stop bits', select('stopBits', [['1', '1'], ['1.5', '1.5'], ['2', '2']], s.stopBits || 1)),
+          field('Parity', select('parity', [['none', 'None'], ['even', 'Even'], ['odd', 'Odd']], s.parity || 'none')),
+          field('Stop bits', select('stopBits', [['1', '1'], ['2', '2']], s.stopBits || 1)),
           field('Flow control', select('flowControl', [['none', 'None'], ['hardware', 'RTS/CTS'], ['software', 'XON/XOFF']], s.flowControl || 'none'))),
         serialList, baudList),
       el('div', { dataset: { only: 'local' } },
@@ -440,10 +609,12 @@
         fwdBox,
         el('button.btn.small', { type: 'button', on: { click: () => addFwd() } }, icon('plus', 12), 'Add forward')),
       el('div', { dataset: { only: 'telnet serial local' } }, el('p.muted', { text: 'No advanced options for this protocol.' })));
-    if (s.legacyAlgorithms === undefined && isNew) f.legacyAlgorithms.checked = App.settings.ssh.legacyAlgorithms;
-    if (s.autoLogin === undefined) f.autoLogin.checked = true;
+    // Not set in the session: the setting for all of them counts.
+    if (s.legacyAlgorithms === undefined) f.legacyAlgorithms.checked = App.settings.ssh.legacyAlgorithms;
+    if (s.autoLogin === undefined) f.autoLogin.checked = App.settings.telnet.autoLogin;
 
-    const body = el('div', tabBar, ...Object.values(panes));
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
+    const body = el('div', err, tabBar, ...Object.values(panes));
     setProto(s.protocol);
     f.username.addEventListener('input', syncCred);
     syncCred();
@@ -469,7 +640,7 @@
       out.jumpId = f.jumpId.value || null;
       out.credentialId = credSel.value || null;
       out.keepalive = f.keepalive.value === '' ? undefined : Number(f.keepalive.value);
-      out.forwards = [...fwdBox.children].map((r) => r._get()).filter((x) => x.listenPort);
+      out.forwards = [...fwdBox.children].filter((r) => !r._empty()).map((r) => r._get());
       if (!out.name) out.name = out.protocol === 'serial' ? out.serialPath : out.protocol === 'local' ? (out.shell || 'Local shell') : out.host;
       // Keep only what belongs to the protocol (no baud rate on an SSH session).
       if (out.protocol !== 'serial') for (const k of ['serialPath', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flowControl']) delete out[k];
@@ -477,23 +648,63 @@
       return out;
     };
 
-    const validate = () => {
-      const p = s.protocol;
-      if ((p === 'ssh' || p === 'telnet') && !f.host.value.trim()) { toast('Host is required', 'error'); f.host.focus(); return false; }
-      if (p === 'serial' && !f.serialPath.value.trim()) { toast('Serial port is required', 'error'); return false; }
-      return true;
+    // Of a saved session only what was changed here is written: the rest - also
+    // what this dialog does not show - stays exactly as it was.
+    const start = isNew ? null : collect();
+    const result = () => {
+      const now = collect();
+      if (isNew) return now;
+      const out = { ...existing };
+      for (const k of new Set([...Object.keys(start), ...Object.keys(now)])) {
+        if (JSON.stringify(now[k]) === JSON.stringify(start[k])) continue;
+        if (now[k] === undefined) delete out[k]; else out[k] = now[k];
+      }
+      return out;
     };
 
-    const save = async (connect) => {
-      const out = collect();
-      const idx = App.tree.sessions.findIndex((x) => x.id === out.id);
-      if (idx >= 0) App.tree.sessions[idx] = out; else App.tree.sessions.push(out);
-      if (App.vault.unlocked) {
-        try { await vytty.vault.set(out.id, { ...secret, password: pw.value, passphrase: passphrase.value }); } catch (e) { toast(`Vault: ${e.message}`, 'error'); }
+    const showTab = (name) => { const b = [...tabBar.children].find((x) => x.textContent === name); if (b) b.click(); };
+    const fail = (text, input, tab) => {
+      err.textContent = text;
+      err.classList.remove('hidden');
+      err.scrollIntoView({ block: 'nearest' });
+      if (tab) showTab(tab);
+      if (input) input.focus();
+      return false;
+    };
+    const validate = () => {
+      const p = s.protocol;
+      const net = p === 'ssh' || p === 'telnet';
+      if (net && !f.host.value.trim()) return fail('Host is required', f.host, 'General');
+      if (net && f.port.value.trim() && !portOk(f.port.value)) return fail('The port must be a number between 1 and 65535', f.port, 'General');
+      if (p === 'serial' && !f.serialPath.value.trim()) return fail('Serial port is required', f.serialPath, 'General');
+      if (p === 'serial' && !/^[1-9]\d{0,7}$/.test(f.baudRate.value.trim())) return fail('The baud rate must be a number', f.baudRate, 'General');
+      if (p !== 'ssh') return true;
+      if (f.keepalive.value.trim() && !/^\d{1,4}$/.test(f.keepalive.value.trim())) return fail('The keepalive interval must be a number of seconds', f.keepalive, 'Advanced');
+      const bad = [...fwdBox.children].map((r) => r._problem()).find(Boolean);
+      return bad ? fail(bad[1], bad[0], 'Advanced') : true;
+    };
+
+    // The dialog closes when it is saved, not before.
+    let saved = null;
+    const save = async () => {
+      if (!validate()) return false;
+      const out = result();
+      const before = App.tree.sessions;
+      const i = before.findIndex((x) => x.id === out.id);
+      App.tree.sessions = i >= 0 ? before.map((x, k) => (k === i ? out : x)) : [...before, out];
+      if (isNew) reveal(out);
+      try { await App.trySaveTree(); } catch (e) {
+        App.tree.sessions = before;
+        return fail(`Not saved: ${e.message}`);
       }
-      selected.clear(); selected.add(out.id); anchorId = out.id;
-      await App.saveTree();
-      if (connect) App.emit('open-session', out);
+      saved = out;
+      const changed = pw.value !== (secret.password || '') || passphrase.value !== (secret.passphrase || '');
+      if (!vaultLocked && changed) {
+        try { await vytty.vault.set(out.id, { ...await vytty.vault.get(out.id), password: pw.value, passphrase: passphrase.value }); } catch (e) {
+          return fail(`The session is saved, its password is not: ${e.message}`);
+        }
+      }
+      return true;
     };
 
     const res = await modal({
@@ -503,12 +714,13 @@
       body,
       buttons: [
         { label: 'Cancel', value: null },
-        { label: 'Save', value: 'save', validate },
-        { label: isNew ? 'Save & connect' : 'Save & connect', value: 'connect', primary: true, validate },
+        { label: 'Save', value: 'save', validate: save },
+        { label: 'Save & connect', value: 'connect', primary: true, validate: save },
       ],
     });
-    if (res === 'save') await save(false);
-    if (res === 'connect') await save(true);
+    if (saved) selectRow(saved.id);
+    if (res === 'connect') App.emit('open-session', saved);
+    return saved;
   }
 
   // ---------------------------------------------------- quick connect
@@ -523,10 +735,12 @@
     if ((m = /^(?:serial\s+)?(COM\d+|\/dev\/\S+)(?:[\s:@,]+(\d+))?$/i.exec(s))) {
       return { protocol: 'serial', name: m[1].toUpperCase(), serialPath: m[1].toUpperCase().startsWith('COM') ? m[1].toUpperCase() : m[1], baudRate: Number(m[2]) || 9600 };
     }
-    if ((m = /^telnet\s+(?:([^@\s]+)@)?(\[[^\]]+\]|[^\s:]+)(?::(\d+))?(?:\s+(\d+))?$/i.exec(s))) {
+    // The user name may hold an @ (a domain account); an IPv6 address may come
+    // without brackets, then without a port.
+    if ((m = /^telnet\s+(?:(\S+)@)?(\[[^\]]+\]|(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]*(?:%[\w.-]+)?|[^\s:@]+)(?::(\d+))?(?:\s+(\d+))?$/i.exec(s))) {
       return { protocol: 'telnet', name: m[2], username: m[1] || '', host: m[2].replace(/^\[|\]$/g, ''), port: Number(m[3] || m[4]) || 23 };
     }
-    if ((m = /^(?:ssh\s+)?(?:-p\s*(\d+)\s+)?(?:([^@\s]+)@)?(\[[^\]]+\]|[^\s:@]+)(?::(\d+))?(?:\s+(?:-p\s*)?(\d+))?$/i.exec(s))) {
+    if ((m = /^(?:ssh\s+)?(?:-p\s*(\d+)\s+)?(?:(\S+)@)?(\[[^\]]+\]|(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]*(?:%[\w.-]+)?|[^\s:@]+)(?::(\d+))?(?:\s+(?:-p\s*)?(\d+))?$/i.exec(s))) {
       const host = m[3].replace(/^\[|\]$/g, '');
       return { protocol: 'ssh', name: `${m[2] ? `${m[2]}@` : ''}${host}`, username: m[2] || '', host, port: Number(m[1] || m[4] || m[5]) || 22 };
     }
@@ -550,7 +764,8 @@
       App.saveSettings();
       refresh();
       qc.value = '';
-      App.emit('open-session', { id: null, highlight: 'auto', logging: true, autoLogin: true, ...spec });
+      if (spec.port && !portOk(spec.port)) { toast('The port must be between 1 and 65535', 'error'); return; }
+      App.emit('open-session', { id: null, logging: true, ...spec });
     });
   }
 
@@ -560,10 +775,8 @@
     const defaults = { ...spec };
     delete defaults.jump;
     delete defaults.id;
-    const before = new Set(App.tree.sessions.map((x) => x.id));
-    await editSession(null, defaults);
-    const created = App.tree.sessions.find((x) => !before.has(x.id));
-    if (created && tab) { tab.source = created; tab.setTitle(created.name); }
+    const created = await editSession(null, defaults);
+    if (created && tab) { tab.ownTitle = false; tab.adopt(created); App.emit('tab-state', tab); }
     return created || null;
   }
 
@@ -571,15 +784,20 @@
   function initSessionsPanel() {
     const panel = $('#panel-sessions');
     const search = el('input', { type: 'text', placeholder: 'Search sessions', spellcheck: false });
-    search.addEventListener('input', () => { filter = search.value.trim(); renderTree(); });
+    const find = () => { clearTimeout(searchTimer); if (filter === search.value.trim()) return; filter = search.value.trim(); scroller.scrollTop = 0; renderTree(); };
+    let searchTimer = null;
+    search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(find, 150); });
     search.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { search.value = ''; filter = ''; renderTree(); }
+      if (e.key === 'Escape') { search.value = ''; find(); }
       if (e.key === 'Enter') {
-        const first = panel.querySelector('.tree-row[data-session]');
-        if (first) App.emit('open-session', App.session(first.dataset.session));
+        find();
+        const first = rows.find((r) => r.session);
+        if (first) App.emit('open-session', first.session);
       }
+      if (e.key === 'ArrowDown') { e.preventDefault(); find(); scroller.focus(); goRow(0); }
     });
-    const scroll = el('div.panel-scroll', { tabIndex: 0 });
+    listEl = el('div.tree-list');
+    const scroll = scroller = el('div.panel-scroll', { tabIndex: 0, role: 'tree', 'aria-label': 'Sessions', 'aria-multiselectable': 'true' }, listEl);
     panel.append(
       el('div.panel-head',
         el('div.search-box', icon('search', 13), search),
@@ -588,32 +806,19 @@
       scroll);
     dropTarget(scroll, null);
     scroll.addEventListener('contextmenu', (e) => {
-      if (e.target !== scroll && !e.target.classList.contains('panel-empty')) return;
+      if (e.target !== scroll && e.target !== listEl && !e.target.classList.contains('panel-empty')) return;
       e.preventDefault();
       contextMenu(e.clientX, e.clientY, [
         { label: 'New session…', icon: 'plus', action: () => editSession() },
         { label: 'New folder…', icon: 'folderPlus', action: () => newFolder() },
       ]);
     });
-    scroll.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !filter) {
-        e.preventDefault();
-        for (const id of visibleSessionIds()) selected.add(id);
-        paintSelection();
-        return;
-      }
-      const list = selectedSessions();
-      if (!list.length) return;
-      if (e.key === 'Delete') { e.preventDefault(); deleteSessions(list); }
-      else if (e.key === 'Enter') { e.preventDefault(); list.forEach((s) => App.emit('open-session', s)); }
-      else if (e.key === 'F2' && list.length === 1) { e.preventDefault(); renameSession(list[0]); }
-      else if (e.key === 'Escape') { selected.clear(); paintSelection(); }
-    });
-    App.on('tree', () => {
-      const alive = new Set(App.tree.sessions.map((s) => s.id));
-      for (const id of [...selected]) if (!alive.has(id)) selected.delete(id);
-      renderTree();
-    });
+    scroll.addEventListener('keydown', (e) => { if (e.target === scroll) treeKeys(e); });
+    scroll.addEventListener('scroll', paintRows, { passive: true });
+    new ResizeObserver(paintRows).observe(scroll);
+    App.on('theme', () => requestAnimationFrame(paintRows)); // another style: another row height
+    App.on('panel-shown', (name) => { if (name === 'sessions') paintRows(); });
+    App.on('tree', renderTree);
     App.on('new-session', () => editSession());
     App.on('edit-session', (s) => editSession(s));
     App.on('focus-session-search', () => { App.emit('show-panel', 'sessions'); search.focus(); search.select(); });

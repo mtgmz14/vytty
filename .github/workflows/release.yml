@@ -113,8 +113,8 @@ jobs:
         libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev
         xvfb xauth imagemagick openssh-server tmux inotify-tools
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -125,7 +125,7 @@ jobs:
         run: |
           echo "prefix=apt-$ImageOS-" >> "$GITHUB_OUTPUT"
           echo "key=apt-$ImageOS-$ImageVersion-$(echo "$APT_PACKAGES" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: apt-cache
         with:
           path: ~/apt-archives
@@ -139,7 +139,7 @@ jobs:
           sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
           sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
         with:
           path: ~/apt-archives
@@ -148,7 +148,7 @@ jobs:
       # versions are in use, and a cache saved with one is no use to the other.
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ env.VYTTY_SAVE_CACHES }}
       # No install scripts: they only build ssh2's optional native crypto (2 minutes on Windows).
@@ -166,7 +166,7 @@ jobs:
         run: |
           cargo build -p vytty --locked
           xvfb-run -a -s "-screen 0 1360x860x24" node test/e2e/run.js
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: e2e-screenshots
@@ -181,8 +181,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -190,7 +190,7 @@ jobs:
       # versions are in use, and a cache saved with one is no use to the other.
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
@@ -225,8 +225,8 @@ jobs:
       # Code signing (SignPath waits for a manual approval) only for builds that may be released.
       VYTTY_SIGN: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -234,7 +234,7 @@ jobs:
       # versions are in use, and a cache saved with one is no use to the other.
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
@@ -265,7 +265,7 @@ jobs:
       - name: Upload Vytty.exe for signing
         if: env.VYTTY_SIGN == 'true' && vars.SIGNPATH_ORGANIZATION_ID != ''
         id: unsigned-exe
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-exe
           path: dist/win-unpacked/Vytty.exe
@@ -375,7 +375,7 @@ jobs:
           if (Test-Path $lnk) { throw 'the Start menu shortcut is left behind' }
           Get-AuthenticodeSignature $msi | Format-Table Status, SignerCertificate, Path -AutoSize
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vytty-windows
           path: |
@@ -393,8 +393,8 @@ jobs:
         libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libxdo-dev
         file xvfb xauth
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -403,7 +403,7 @@ jobs:
         run: |
           echo "prefix=apt-$ImageOS-" >> "$GITHUB_OUTPUT"
           echo "key=apt-$ImageOS-$ImageVersion-$(echo "$APT_PACKAGES" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: apt-cache
         with:
           path: ~/apt-archives
@@ -417,7 +417,7 @@ jobs:
           sudo apt-get autoclean -o Dir::Cache::Archives="$HOME/apt-archives"
           sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
           sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: env.VYTTY_SAVE_CACHES == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
         with:
           path: ~/apt-archives
@@ -426,7 +426,7 @@ jobs:
       # versions are in use, and a cache saved with one is no use to the other.
       - name: Rust (stable)
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ env.VYTTY_SAVE_CACHES }}
       - run: npm ci --ignore-scripts
@@ -444,7 +444,7 @@ jobs:
         env:
           WEBKIT_DISABLE_COMPOSITING_MODE: 1
         run: xvfb-run -a dist/Vytty-*.AppImage --appimage-extract-and-run --smoke-test
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vytty-linux
           path: dist/Vytty-*.AppImage
@@ -464,11 +464,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: vytty-*
           path: release
@@ -486,7 +486,7 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Build provenance (gh attestation verify <file> --repo ${{ github.repository }})
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/Vytty-*
       - name: Publish the release (a draft while the update key is offline)

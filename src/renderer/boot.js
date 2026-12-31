@@ -28,7 +28,7 @@
     const remember = rememberBox(await vytty.vault.status());
     const pw1 = el('input.input', { type: 'password', autofocus: true, autocomplete: 'new-password' });
     const pw2 = el('input.input', { type: 'password', autocomplete: 'new-password' });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const res = await modal({
       title: 'Set up the credential vault',
       width: 480,
@@ -63,15 +63,17 @@
   async function vaultUnlock() {
     const st = await vytty.vault.status();
     if (!st.exists) return vaultSetup();
+    if (st.unlocked) return refreshVault(); // the window was loaded again
+    if (st.lostMaster) return vaultWithoutMaster();
     if (st.mode === 'none') { await vytty.vault.unlock(''); return refreshVault(); }
-    if (st.remembered) {
+    if (st.remembered && !st.lockedByUser) {
       try { await vytty.vault.unlockRemembered(); return refreshVault(); } catch (e) {
         toast(`Saved master password not usable here (${e.message}) - enter it once more`, 'info', 6000);
       }
     }
     const remember = rememberBox(st);
     const pw = el('input.input', { type: 'password', autofocus: true });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const res = await modal({
       title: 'Unlock vault',
       width: 420,
@@ -94,6 +96,23 @@
       if (ok) { await vytty.vault.reset(); await refreshVault(); return vaultSetup(); }
       return vaultUnlock();
     }
+    await refreshVault();
+  }
+
+  // The vault had a master password on this computer and now has none: not
+  // opened (and nothing saved in it) before the user knows.
+  async function vaultWithoutMaster() {
+    const r = await modal({
+      title: 'The vault has no master password any more',
+      width: 480,
+      focus: 'cancel',
+      body: [
+        el('p', { text: 'The vault in the data folder had a master password when it was last used on this computer. Now it has none: it was changed on another computer, or somebody replaced it.' }),
+        el('p', { text: 'Passwords saved in it can be read by anyone who can open the folder.' }),
+      ],
+      buttons: [{ label: 'Leave it locked', value: null }, { label: 'I changed it - open the vault', value: 'ok', danger: true }],
+    });
+    if (r === 'ok') await vytty.vault.acceptNoMaster();
     await refreshVault();
   }
 
@@ -123,12 +142,12 @@
     }
     const pw1 = el('input.input', { type: 'password', autofocus: true, autocomplete: 'new-password' });
     const pw2 = el('input.input', { type: 'password', autocomplete: 'new-password' });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const res = await modal({
       title: 'New master password',
       body: [err, el('label.field', el('span', { text: 'New master password' }), pw1), el('label.field', el('span', { text: 'Repeat' }), pw2)],
       buttons: [{ label: 'Cancel', value: null }, { label: 'Save', value: 'ok', primary: true, validate: () => {
-        const msg = !pw1.value ? 'Enter a password' : pw1.value !== pw2.value ? 'Passwords do not match' : '';
+        const msg = !pw1.value ? 'Enter a password' : pw1.value !== pw2.value ? 'Passwords do not match' : pw1.value.length < 6 ? 'Use at least 6 characters' : '';
         err.textContent = msg;
         err.classList.toggle('hidden', !msg);
         return !msg;
@@ -136,8 +155,10 @@
     });
     if (res !== 'ok') return;
     try {
-      await vytty.vault.change(old, pw1.value);
+      const st = await vytty.vault.change(old, pw1.value);
       toast('Master password changed', 'ok');
+      const lost = (st.lost || []).map((id) => (App.session(id) || App.credential(id) || {}).name).filter(Boolean);
+      if (lost.length) toast(`Damaged in the vault, please enter again: ${lost.join(', ')}`, 'error', 0);
     } catch (e) { toast(e.message, 'error'); }
     await refreshVault();
   }
@@ -146,45 +167,70 @@
   App.on('vault-click', (e) => {
     if (!App.vault.exists) return vaultSetup();
     if (!App.vault.unlocked) return vaultUnlock();
-    const r = $('#statusbar').getBoundingClientRect();
-    contextMenu(r.right - 230, r.top - 140, [
+    const bar = $('#statusbar');
+    const r = bar.getBoundingClientRect();
+    contextMenu(r.right - 230, r.top, [
       App.vault.mode === 'master' ? { label: 'Lock vault', icon: 'lock', action: vaultLock } : null,
       App.vault.mode === 'master' && App.vault.canRemember ? (App.vault.remembered
         ? { label: 'Forget on this computer', icon: 'key', action: vaultForget }
         : { label: 'Remember on this computer', icon: 'key', action: vaultRemember }) : null,
       { label: App.vault.mode === 'master' ? 'Change master password…' : 'Set master password…', icon: 'key', action: vaultChangeMaster },
       { label: 'Vault settings…', icon: 'settings', action: () => App.emit('open-settings', 'Vault & security') },
-    ]);
+    ], { anchor: bar });
   });
 
   // -------------------------------------------- prompts from main process
+  // Both dialogs can appear while the user types in a terminal: a key or a
+  // click meant for it must not answer them (guard).
+  const questions = new Map(); // reqId -> the open dialog
+  vytty.onPromptCancel((reqId) => { const q = questions.get(reqId); if (q) q.close(null); });
+  vytty.onNotice((kind, text) => toast(text, kind, kind === 'info' ? 4000 : 9000));
+  const logState = (dir, problem) => {
+    if (App.info) App.info.logDir = dir;
+    if (problem && !App.logProblem) toast(`The session logs cannot be written: ${problem}\nThey are kept and saved when it works again.`, 'error', 0, { key: 'logs' });
+    else if (!problem && App.logProblem) toast('The session logs are written again', 'ok', 4000, { key: 'logs' });
+    App.logProblem = problem || null;
+    App.renderStatus();
+  };
+  vytty.onLogState(logState);
   vytty.onPrompt(async (reqId, kind, p) => {
     let answer = null;
+    const track = (q) => { questions.set(reqId, q); return q; };
     if (kind === 'hostkey') {
       const changed = !!p.previous;
-      answer = await modal({
+      answer = await track(modal({
         title: changed ? 'WARNING: host key changed' : 'Unknown host key',
         width: 540,
+        focus: 'cancel',
+        enter: false,
+        guard: true,
         body: [
           changed
             ? el('div.notice.danger', { text: `The host key for ${p.host}:${p.port} is different from the one saved earlier. This can mean the host was reinstalled or re-keyed, or that someone is intercepting the connection.` })
             : el('p', { text: `First connection to ${p.host}:${p.port}. Check the fingerprint before trusting it.` }),
           el('div.kv',
             changed ? [el('span.k', { text: 'Saved fingerprint' }), el('span.v.mono', { text: p.previous })] : null,
+            p.type ? [el('span.k', { text: 'Key type' }), el('span.v.mono', { text: p.type })] : null,
             el('span.k', { text: changed ? 'New fingerprint' : 'Fingerprint' }), el('span.v.mono', { text: p.fingerprint })),
         ],
         buttons: [{ label: 'Cancel', value: false }, { label: changed ? 'Accept new key' : 'Trust & connect', value: true, primary: !changed, danger: changed }],
-      }) === true;
+      })) === true;
     } else if (kind === 'secret') {
       const canSave = p.allowSave && App.vault.unlocked;
-      const r = await inputBox(p.title || 'Authentication', p.label || 'Password', {
+      // Texts of the server are shown as such: it must not look like Vytty asks
+      // for something else (the master password, say).
+      const from = p.server;
+      const r = await track(inputBox(p.title || 'Log in', p.label || 'Password', {
         password: !p.plain,
         okLabel: 'Continue',
+        guard: true,
+        intro: from ? el('div.server-says', el('span.k', { text: 'The server asks:' }), from.about ? el('p', { text: from.about }) : null, el('p.mono', { text: from.prompt || '(no text)' })) : null,
         checkbox: canSave ? { label: 'Save in vault', checked: true } : null,
-      });
+      }));
       answer = r ? { value: r.value, save: canSave && r.checked } : null;
       if (r && r.checked && canSave) setTimeout(refreshVault, 500);
     }
+    questions.delete(reqId);
     vytty.replyPrompt(reqId, answer);
   });
 
@@ -203,7 +249,7 @@
     newSession: () => App.emit('new-session'),
     quickConnect: () => { $('#qc-input').focus(); $('#qc-input').select(); },
     searchSessions: () => App.emit('focus-session-search'),
-    duplicateTab: (t) => t && App.openSession(t.source),
+    duplicateTab: (t) => t && t.duplicate(),
     closeTab: (t) => t && t.close(),
     nextTab: () => cycleTab(1),
     prevTab: () => cycleTab(-1),
@@ -252,11 +298,13 @@
     return true;
   };
 
+  // In a text field these keys mean the field, not the terminal behind it.
+  const FIELD_KEYS = new Set(['copy', 'paste', 'clear', 'closeTab', 'reconnect']);
   document.addEventListener('keydown', (e) => {
     if (e.target.classList && e.target.classList.contains('xterm-helper-textarea')) return; // handled by the terminal
     const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
     const c = combo(e);
-    if (inField && !/^Ctrl\+Shift\+|^Ctrl\+Tab|^F11$|^Alt\+\d$/.test(c)) return;
+    if (inField && (!/^Ctrl\+Shift\+|^Ctrl\+Tab|^F11$|^Alt\+\d$/.test(c) || FIELD_KEYS.has(keymap().get(c)))) return;
     App.handleShortcut(e);
   });
 
@@ -271,7 +319,7 @@
       try { localStorage.setItem('vytty.panel', name); } catch { /* ignore */ }
       App.emit('panel-shown', name);
     };
-    nav.append(...panels.map(([id, label, ic]) => el('button.side-tab', { dataset: { p: id }, on: { click: () => show(id) } }, icon(ic, 14), label)));
+    nav.append(...panels.map(([id, label, ic]) => el('button.side-tab', { dataset: { p: id }, title: label, on: { click: () => show(id) } }, icon(ic, 14), el('span.label', { text: label }))));
     App.on('show-panel', show);
     let last = 'sessions';
     try { last = localStorage.getItem('vytty.panel') || 'sessions'; } catch { /* ignore */ }
@@ -281,6 +329,8 @@
   // --------------------------------------------------------- boot
   async function boot() {
     [App.info, App.settings, App.tree] = await Promise.all([vytty.appInfo(), vytty.settings.get(), vytty.sessions.get()]);
+    App.settings = VyttyClean.settings(App.settings, UI.uid);
+    App.tree = VyttyClean.tree(App.tree, UI.uid);
     App.applyTheme();
     App.initCore();
     App.Sessions.init();
@@ -290,16 +340,28 @@
     App.Sync.init();
     initSidePanels();
     App.emit('tab-changed', null);
+    if (App.info.logProblem) logState(App.info.logDir, App.info.logProblem);
     // The UI is usable: the main process may deliver ssh:// links now (and CI's
     // smoke test of a packaged build ends here).
     vytty.ready();
 
+    let quitting = false; // the question is open
     vytty.win.onCloseRequest(async () => {
+      if (quitting) { vytty.win.closeInsisted(); return; }
       const live = App.tabs.filter((t) => t.state === 'connected');
       if (live.length && App.settings.confirmCloseConnected) {
+        quitting = true;
         const r = await confirmBox('Quit Vytty', `${live.length} session${live.length > 1 ? 's are' : ' is'} still connected. Quit anyway?`, { okLabel: 'Quit', checkbox: { label: 'Do not ask again' } });
+        quitting = false;
         if (!r.ok) return;
         if (r.checked) { App.settings.confirmCloseConnected = false; await App.saveSettings(); }
+      }
+      const left = await App.flush().catch((e) => [['Settings', e.message]]);
+      if (left.length) {
+        quitting = true;
+        const ok = await confirmBox('Not saved', `${left.map(([what, why]) => `${what} could not be saved: ${why}`).join('\n')}\n\nThe last changes are lost if you quit now.`, { okLabel: 'Quit anyway', danger: true });
+        quitting = false;
+        if (!ok) return;
       }
       vytty.win.forceClose();
     });
@@ -312,7 +374,18 @@
   window.addEventListener('DOMContentLoaded', () => {
     boot().catch((e) => {
       console.error(e);
-      document.body.append(el('pre', { text: `Startup failed: ${e.stack || e.message}`, style: { color: 'red', padding: '20px' } }));
+      const text = String((e && (e.stack || e.message)) || e);
+      const dir = App.info && App.info.dataDir;
+      document.body.append(el('div.startup-error',
+        el('h2', { text: 'Vytty could not start' }),
+        el('p', { text: 'A damaged file in the data folder may be the reason: settings.json, sessions.json. The error:' }),
+        el('pre.mono', { text }),
+        el('div.buttons',
+          dir ? el('button.btn', { type: 'button', text: 'Open data folder', on: { click: () => vytty.openPath(dir).catch((e) => toast(e.message, 'error')) } }) : null,
+          el('button.btn', { type: 'button', text: 'Try again', on: { click: () => location.reload() } }),
+          el('button.btn.primary', { type: 'button', text: 'Quit', on: { click: () => vytty.win.forceClose() } }))));
+      // The backend shows the window; it closes without asking now.
+      vytty.failed(text.slice(0, 2000));
     });
   });
 })();

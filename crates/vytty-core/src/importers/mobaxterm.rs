@@ -1,14 +1,20 @@
 //! MobaXterm session files (.mxtsessions, .mobaxterm, MobaXterm.ini or a
-//! single .moba). These are CP1252 INI files whose [Bookmarks*] sections hold
-//! folders (SubRep) and one session per line.
+//! single .moba). These are INI files in the code page of the system whose [Bookmarks*] sections hold
+//! folders (SubRep) and one session per line; a .moba has only such a line.
 //!
 //! A session line is:  Name= [reconnect]#icon#type%p1%p2%...#terminal%...#0#comment#-1
 //! The '%' group after the icon carries the connection parameters; params[0] is
-//! the session type (0 SSH, 1 Telnet, 7 SFTP, 8 Serial, 10 Shell...).
+//! the session type (0 SSH, 1 Telnet, 7 SFTP, 8 Serial, 10 Shell...), and what
+//! the others mean depends on it:
+//!   SSH:    1 host, 2 port, 3 user, 8/9/10/15 gateway hosts, ports, users and
+//!           keys (several are separated by __PIPE__), 14 key
+//!   SFTP:   1 host, 2 port, 3 user, 9 key, 10-14 proxy (14 its plain password)
+//!   Serial: 1 number in the port list, 2 speed + 1000000, 3 data bits - 5,
+//!           4 stop bits - 1, 5 parity, 6 flow control, 8 port "COM3  (name)"
 //!
 //! These files never contain passwords - MobaXterm keeps those encrypted in the
 //! Windows registry, tied to the Windows user.
-use super::common::decode_cp1252;
+use super::common::{decode_ansi, decode_text};
 use crate::util::{jnum, uid, Obj};
 use anyhow::Result;
 use regex::Regex;
@@ -23,6 +29,13 @@ fn unescape(s: &str) -> String {
         .replace("__PERCENT__", "%")
         .replace("__APOS__", "'")
         .replace("__DQUOTE__", "\"")
+        .replace("__DBLQUO__", "\"")
+        .replace("__DIEZE__", "#")
+}
+
+/// "a__PIPE__b": the gateways of a chain, in the order they are connected.
+fn chain(s: &str) -> Vec<String> {
+    unescape(s).split('|').map(|x| x.trim().to_string()).collect()
 }
 
 /// Key paths may be relative to MobaXterm placeholders: "_CurrentDrive_:",
@@ -57,10 +70,12 @@ fn type_label(t: i64, raw: &str) -> String {
     .to_string()
 }
 
+#[derive(Clone)]
 struct Gateway {
     host: String,
     port: i64,
     username: String,
+    key: String,
 }
 
 struct Parser {
@@ -107,7 +122,7 @@ impl Parser {
         self.skipped.insert(label.to_string(), json!(n + 1));
     }
 
-    fn parse_session(&mut self, name: &str, value: &str, folder_id: Option<&String>) -> Option<(Obj, String, Option<Gateway>)> {
+    fn parse_session(&mut self, name: &str, value: &str, folder_id: Option<&String>) -> Option<(Obj, String, Vec<Gateway>)> {
         static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+%").unwrap());
         static USER_HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^@\s/]+)@(.+)$").unwrap());
         static USER_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^@\s/]+)@\S+$").unwrap());
@@ -133,7 +148,7 @@ impl Parser {
         base.insert("folderId".into(), folder_id.cloned().map(Value::String).unwrap_or(Value::Null));
         base.insert("highlight".into(), json!("auto"));
         base.insert("logging".into(), json!(true));
-        let notes = if !comment.is_empty() && comment != "-1" && comment != "0" { comment.to_string() } else { String::new() };
+        let notes = if !comment.is_empty() && comment != "-1" && comment != "0" { unescape(comment) } else { String::new() };
         base.insert("notes".into(), json!(notes));
 
         let mut host = unescape(p(1)).trim().to_string();
@@ -173,28 +188,28 @@ impl Parser {
                 s.insert("host".into(), json!(host));
                 s.insert("port".into(), jnum(num(2, 22.0)));
                 s.insert("username".into(), json!(username));
-                let key = fix_path(p(14)).trim().to_string();
+                let sftp = type_id == 7;
+                let key = fix_path(p(if sftp { 9 } else { 14 })).trim().to_string();
                 if !key.is_empty() {
                     s.insert("keyPath".into(), json!(key));
                 }
-                // SSH gateway (jump host); a chain separated by "|" uses the first hop.
-                let gw_host = unescape(p(8)).trim().split('|').next().unwrap_or("").trim().to_string();
-                let mut gateway = None;
+                let mut gateways = vec![];
                 let mut notes = notes.clone();
-                if !gw_host.is_empty() {
-                    let gw_user = unescape(p(10)).split('|').next().unwrap_or("").trim().to_string();
-                    let gw_port_raw = if p(9).is_empty() { "22" } else { p(9) };
-                    let gp = crate::util::parse_js_number(gw_port_raw.split('|').next().unwrap_or("22"));
-                    gateway = Some(Gateway { host: gw_host, port: if gp == 0.0 { 22 } else { gp as i64 }, username: gw_user });
-                    if p(8).contains('|') {
-                        notes = format!("{}MobaXterm gateway chain {}: only the first hop is used", if notes.is_empty() { String::new() } else { format!("{notes}\n") }, unescape(p(8)));
+                if sftp {
+                    notes = if notes.is_empty() { "(MobaXterm SFTP session)".into() } else { format!("{notes}\n(MobaXterm SFTP session)") };
+                    if !p(11).trim().is_empty() && !matches!(p(10).trim(), "" | "0") {
+                        notes.push_str(&format!("\nProxy in MobaXterm: {}:{}", unescape(p(11)).trim(), p(12).trim()));
+                    }
+                } else {
+                    let (ports, users, keys) = (chain(p(9)), chain(p(10)), chain(p(15)));
+                    let of = |v: &[String], i: usize| v.get(i).cloned().unwrap_or_default();
+                    for (i, gw) in chain(p(8)).into_iter().enumerate().filter(|(_, h)| !h.is_empty()) {
+                        let port = crate::util::parse_js_number(&of(&ports, i));
+                        gateways.push(Gateway { host: gw, port: if port == 0.0 { 22 } else { port as i64 }, username: of(&users, i), key: fix_path(&of(&keys, i)).trim().to_string() });
                     }
                 }
-                if type_id == 7 {
-                    notes = if notes.is_empty() { "(MobaXterm SFTP session)".into() } else { format!("{notes}\n(MobaXterm SFTP session)") };
-                }
                 s.insert("notes".into(), json!(notes));
-                Some((s, label, gateway))
+                Some((s, label, gateways))
             }
             "telnet" => {
                 if host.is_empty() {
@@ -206,28 +221,31 @@ impl Parser {
                 s.insert("port".into(), jnum(num(2, 23.0)));
                 s.insert("username".into(), json!(username));
                 s.insert("autoLogin".into(), json!(true));
-                Some((s, label, None))
+                Some((s, label, vec![]))
             }
             "serial" => {
-                let serial = unescape(p(1)).trim().to_string();
-                if serial.is_empty() {
+                static PORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(COM[0-9]+|/dev/\S+)").unwrap());
+                let port = |i: usize| PORT.captures(&unescape(p(i))).map(|c| c[1].to_string());
+                let Some(serial) = port(8).or_else(|| port(1)) else {
                     self.skip(&label);
                     return None;
-                }
+                };
+                let baud = num(2, 9600.0);
+                let small = |i: usize| p(i).trim().parse::<usize>().ok();
                 s.insert("protocol".into(), json!("serial"));
                 s.insert("serialPath".into(), json!(serial));
-                s.insert("baudRate".into(), jnum(num(2, 9600.0)));
-                s.insert("dataBits".into(), json!(8));
-                s.insert("parity".into(), json!("none"));
-                s.insert("stopBits".into(), json!(1));
-                s.insert("flowControl".into(), json!("none"));
-                Some((s, label, None))
+                s.insert("baudRate".into(), jnum(if baud > 1_000_000.0 && port(8).is_some() { baud - 1_000_000.0 } else { baud }));
+                s.insert("dataBits".into(), json!(small(3).filter(|n| *n <= 3).map_or(8, |n| n + 5)));
+                s.insert("parity".into(), json!(small(5).and_then(|n| ["none", "odd", "even"].get(n).copied()).unwrap_or("none")));
+                s.insert("stopBits".into(), json!(if small(4) == Some(1) { 2 } else { 1 }));
+                s.insert("flowControl".into(), json!(small(6).and_then(|n| ["none", "software", "hardware"].get(n).copied()).unwrap_or("none")));
+                Some((s, label, vec![]))
             }
             _ => {
                 s.insert("protocol".into(), json!("local"));
                 s.insert("shell".into(), json!(""));
                 s.insert("shellArgs".into(), json!(""));
-                Some((s, label, None))
+                Some((s, label, vec![]))
             }
         }
     }
@@ -236,12 +254,15 @@ impl Parser {
 pub fn parse(buf: &[u8]) -> Result<Obj> {
     static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[([^\]]+)\]\s*$").unwrap());
     static BOOKMARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^Bookmarks(_[0-9]+)*$").unwrap());
-    let text = decode_cp1252(buf);
+    // Written in the code page of the system; an editor may have saved the file as something else.
+    let marked = buf.starts_with(&[0xff, 0xfe]) || buf.starts_with(&[0xfe, 0xff]) || buf.starts_with(&[0xef, 0xbb, 0xbf]);
+    let text = if marked { decode_text(buf) } else { decode_ansi(buf) };
     let mut p = Parser { folders: vec![], by_path: HashMap::new(), skipped: Map::new() };
-    let mut sessions: Vec<(Obj, Option<Gateway>)> = vec![];
+    let mut sessions: Vec<(Obj, Vec<Gateway>)> = vec![];
     let (mut total, mut imported) = (0u64, 0u64);
     let mut by_type: Obj = Map::new();
-    let mut in_bookmarks = false;
+    // A .moba file is one session line without a section.
+    let mut in_bookmarks = !text.lines().any(|l| HEADER.is_match(l));
     let mut current: Option<String> = None;
     let bump = |m: &mut Obj, k: &str| {
         let n = m.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -274,41 +295,54 @@ pub fn parse(buf: &[u8]) -> Result<Obj> {
         }
     }
 
-    // One jump session per distinct gateway, in a "Jump hosts" folder.
+    // One jump session per distinct gateway (and way to it), in a "Jump hosts"
+    // folder. In a chain, each gateway is reached through the one before it.
     let mut jumps: HashMap<String, String> = HashMap::new();
     let mut extra: Vec<Obj> = vec![];
-    for (s, gw) in sessions.iter_mut() {
-        let Some(gw) = gw.take() else { continue };
-        let key = format!("{}@{}:{}", gw.username, gw.host, gw.port).to_lowercase();
-        let jump_id = match jumps.get(&key) {
-            Some(id) => id.clone(),
-            None => {
-                let id = uid();
-                let folder = p.folder_for("Jump hosts");
-                let name = format!(
-                    "jump {}{}{}",
-                    if gw.username.is_empty() { String::new() } else { format!("{}@", gw.username) },
-                    gw.host,
-                    if gw.port != 22 { format!(":{}", gw.port) } else { String::new() }
-                );
-                let mut j = Map::new();
-                j.insert("id".into(), json!(id));
-                j.insert("name".into(), json!(name));
-                j.insert("folderId".into(), folder.map(Value::String).unwrap_or(Value::Null));
-                j.insert("protocol".into(), json!("ssh"));
-                j.insert("host".into(), json!(gw.host));
-                j.insert("port".into(), json!(gw.port));
-                j.insert("username".into(), json!(gw.username));
-                j.insert("highlight".into(), json!("auto"));
-                j.insert("logging".into(), json!(true));
-                j.insert("notes".into(), json!("SSH gateway imported from MobaXterm"));
-                extra.push(j);
-                jumps.insert(key, id.clone());
-                bump(&mut by_type, "SSH gateway");
-                id
-            }
-        };
-        s.insert("jumpId".into(), json!(jump_id));
+    for (s, gateways) in sessions.iter_mut() {
+        let mut key = String::new();
+        let mut before: Option<String> = None;
+        for gw in std::mem::take(gateways) {
+            key = format!("{key}>{}@{}:{}", gw.username, gw.host, gw.port).to_lowercase();
+            let id = match jumps.get(&key) {
+                Some(id) => id.clone(),
+                None => {
+                    let id = uid();
+                    let folder = p.folder_for("Jump hosts");
+                    let name = format!(
+                        "jump {}{}{}",
+                        if gw.username.is_empty() { String::new() } else { format!("{}@", gw.username) },
+                        gw.host,
+                        if gw.port != 22 { format!(":{}", gw.port) } else { String::new() }
+                    );
+                    let mut j = Map::new();
+                    j.insert("id".into(), json!(id));
+                    j.insert("name".into(), json!(name));
+                    j.insert("folderId".into(), folder.map(Value::String).unwrap_or(Value::Null));
+                    j.insert("protocol".into(), json!("ssh"));
+                    j.insert("host".into(), json!(gw.host));
+                    j.insert("port".into(), json!(gw.port));
+                    j.insert("username".into(), json!(gw.username));
+                    if !gw.key.is_empty() {
+                        j.insert("keyPath".into(), json!(gw.key));
+                    }
+                    if let Some(b) = &before {
+                        j.insert("jumpId".into(), json!(b));
+                    }
+                    j.insert("highlight".into(), json!("auto"));
+                    j.insert("logging".into(), json!(true));
+                    j.insert("notes".into(), json!("SSH gateway imported from MobaXterm"));
+                    extra.push(j);
+                    jumps.insert(key.clone(), id.clone());
+                    bump(&mut by_type, "SSH gateway");
+                    id
+                }
+            };
+            before = Some(id);
+        }
+        if let Some(id) = before {
+            s.insert("jumpId".into(), json!(id));
+        }
     }
     let mut all: Vec<Obj> = sessions.into_iter().map(|(s, _)| s).collect();
     all.extend(extra);
@@ -332,4 +366,59 @@ pub fn parse(buf: &[u8]) -> Result<Obj> {
     out.insert("sessions".into(), Value::Array(all.into_iter().map(Value::Object).collect()));
     out.insert("stats".into(), json!({ "total": total, "imported": imported, "byType": by_type, "skipped": p.skipped }));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Lines as MobaXterm writes them (names and addresses changed).
+    const TAIL: &str = "#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%0%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%1%-1%-1#0# #-1";
+
+    fn import(text: &[u8]) -> Vec<Value> {
+        parse(text).unwrap()["sessions"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn sftp_has_its_own_columns() {
+        let text = format!("[Bookmarks]\r\nSubRep=\r\nfiles=#140#7%files.example.com%2222%[ops]%-1%0%%0%0%C:\\keys\\id_rsa%3%proxy.example.com%1080%me%proxy-secret%C:\\Users%-1{TAIL}\r\n");
+        let all = import(text.as_bytes());
+        assert_eq!(all.len(), 1, "no jump host is made up: {all:#?}");
+        let s = &all[0];
+        assert_eq!((&s["host"], &s["port"], &s["username"], &s["keyPath"]), (&json!("files.example.com"), &json!(2222), &json!("ops"), &json!("C:\\keys\\id_rsa")));
+        assert!(s.get("jumpId").is_none());
+        assert!(!text.is_empty() && !format!("{all:?}").contains("proxy-secret"), "the proxy password is left out");
+    }
+
+    #[test]
+    fn serial_speed_and_port() {
+        let text = format!("[Bookmarks]\nSubRep=\nusb=#131#8%-2%1009600%3%0%0%1%2%COM3  (USB Serial Port (COM3)){TAIL}\nodd=#131#8%0%1115200%2%1%1%2%2%/dev/ttyUSB0{TAIL}\n");
+        let all = import(text.as_bytes());
+        let of = |s: &Value| ["serialPath", "baudRate", "dataBits", "stopBits", "parity", "flowControl"].map(|k| s[k].clone());
+        assert_eq!(of(&all[0]), [json!("COM3"), json!(9600), json!(8), json!(1), json!("none"), json!("software")]);
+        assert_eq!(of(&all[1]), [json!("/dev/ttyUSB0"), json!(115200), json!(7), json!(2), json!("odd"), json!("hardware")]);
+    }
+
+    #[test]
+    fn a_chain_of_gateways_and_escapes() {
+        let text = format!("[Bookmarks]\nSubRep=\nrack __DIEZE__4__PTVIRG__ b=#109#0%10.0.0.9%22%admin%%-1%-1%%gw1.example.com__PIPE__gw2.example.com%2222__PIPE__22%ann__PIPE__bob%0%0%0%%__PIPE__%-1{}\n", TAIL.replace("#0# #-1", "#0#row __DIEZE__2#-1"));
+        let all = import(text.as_bytes());
+        let by = |host: &str| all.iter().find(|s| s["host"] == json!(host)).unwrap();
+        let (target, g1, g2) = (by("10.0.0.9"), by("gw1.example.com"), by("gw2.example.com"));
+        assert_eq!((&target["name"], &target["notes"]), (&json!("rack #4; b"), &json!("row #2")));
+        assert_eq!((&target["jumpId"], &g2["jumpId"]), (&g2["id"], &g1["id"]), "the target through gw2, gw2 through gw1");
+        assert_eq!((&g1["port"], &g1["username"], &g2["port"], &g2["username"]), (&json!(2222), &json!("ann"), &json!(22), &json!("bob")));
+    }
+
+    #[test]
+    fn other_encodings_and_a_single_session() {
+        let line = format!("źródło=#109#0%10.0.0.1%22%admin{TAIL}");
+        let ini = format!("[Bookmarks]\r\nSubRep=\r\n{line}\r\n");
+        let utf8: Vec<u8> = [&[0xef, 0xbb, 0xbf], ini.as_bytes()].concat();
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(ini.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for bytes in [utf8, utf16] {
+            assert_eq!(import(&bytes)[0]["name"], json!("źródło"));
+        }
+        assert_eq!(import(line.replace("źródło", "one").as_bytes()).len(), 1, "a .moba file");
+    }
 }

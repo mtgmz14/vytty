@@ -11,3 +11,6 @@ test/e2e/out/
 
 # core dumps
 core.[0-9]*
+
+# written by a Windows type-check on Linux
+/src-tauri/gen/schemas/windows-schema.json

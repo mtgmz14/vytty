@@ -94,6 +94,19 @@ fn title_bar_on(s: &WindowState, m: &Monitor) -> i64 {
     }
 }
 
+/// The restored window on the monitor it was maximized on: as it is when it is
+/// there already, else in its middle.
+pub fn brought_to(s: &WindowState, m: &Monitor) -> WindowState {
+    let (cx, cy) = (s.x as i64 + s.width as i64 / 2, s.y as i64 + s.height as i64 / 2);
+    let inside = |v: i64, from: i32, size: u32| (from as i64..from as i64 + size as i64).contains(&v);
+    if inside(cx, m.x, m.width) && inside(cy, m.y, m.height) {
+        return *s;
+    }
+    let size = |v: u32, max: u32| ((v as f64 / s.scale * m.scale).round() as u32).min(max);
+    let (width, height) = (size(s.width, m.width), size(s.height, m.height));
+    WindowState { x: m.x + ((m.width - width) / 2) as i32, y: m.y + ((m.height - height) / 2) as i32, width, height, scale: m.scale, ..*s }
+}
+
 /// Fits a logical size between the minimum and the monitor's work area.
 fn fit(size: (f64, f64), m: Option<&Monitor>) -> (f64, f64) {
     let (mut w, mut h) = size;
@@ -138,6 +151,18 @@ mod tests {
 
     fn mon(x: i32, y: i32, w: u32, h: u32, scale: f64) -> Monitor {
         Monitor { x, y, width: w, height: h, scale }
+    }
+
+    #[test]
+    fn maximized_on_the_other_monitor() {
+        let (left, right) = (mon(0, 0, 1920, 1040, 1.0), mon(1920, 0, 3840, 2080, 2.0));
+        let s = state(100, 100, 1000, 800, 1.0, true);
+        assert_eq!(brought_to(&s, &left), s);
+        let there = brought_to(&s, &right);
+        assert_eq!(there, state(1920 + 920, 240, 2000, 1600, 2.0, true));
+        let p = placement(Some(&there), &[left, right], Some(&left));
+        assert_eq!((p.physical, p.width, p.height, p.maximized), (Some((2840, 240)), 1000.0, 800.0, true));
+        assert_eq!(brought_to(&there, &right), there);
     }
 
     #[test]

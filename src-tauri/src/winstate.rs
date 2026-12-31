@@ -59,15 +59,17 @@ fn record(window: &Window, st: &App) {
     if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) {
         return;
     }
+    // Everything from the window first: asking it can run other events, and
+    // those must not find the lock taken.
     let maximized = window.is_maximized().unwrap_or(false);
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else { return };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let on = if maximized { window.current_monitor().ok().flatten().map(|m| monitor(&m)) } else { None };
     let mut g = st.win_state.lock().unwrap();
     let next = match *g {
-        Some(s) if maximized => Some(WindowState { maximized: true, ..s }),
-        _ => {
-            let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else { return };
-            let scale = window.scale_factor().unwrap_or(1.0);
-            Some(WindowState { x: pos.x, y: pos.y, width: size.width, height: size.height, scale, maximized })
-        }
+        // Maximized on another monitor: it comes back on that one.
+        Some(s) if maximized => Some(WindowState { maximized: true, ..on.map_or(s, |m| winstate::brought_to(&s, &m)) }),
+        _ => Some(WindowState { x: pos.x, y: pos.y, width: size.width, height: size.height, scale, maximized }),
     };
     if next == *g {
         return;

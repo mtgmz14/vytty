@@ -9,7 +9,7 @@
 //! are watched while the drag is in progress). No helper processes: earlier
 //! versions asked a hidden PowerShell for the open Explorer folders, which
 //! endpoint protection rightly treats as suspicious.
-use crate::conn::sftp::drag_root;
+use crate::conn::sftp::{drag_root, local_names};
 use crate::util::s;
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
@@ -28,21 +28,13 @@ pub struct Placeholders {
     pub files: Vec<PathBuf>,
 }
 
-fn remote_name(item: &Value) -> String {
-    let p = s(item.get("path"));
-    p.rsplit('/').find(|x| !x.is_empty()).unwrap_or("file").to_string()
-}
-
-/// 0-byte files (or empty folders) named like the remote items.
+/// 0-byte files (or empty folders) named like the download will name them.
 pub fn make_placeholders(items: &[Value]) -> Result<Placeholders> {
     let dir = drag_root().join(format!("d-{}", hex::encode(crate::util::random_bytes::<6>())));
     std::fs::create_dir_all(&dir)?;
     let mut files = vec![];
-    for it in items {
-        let name = remote_name(it);
-        if name == ".." || name == "." || name.contains(['\\', '/']) {
-            anyhow::bail!("Unsafe file name {name}");
-        }
+    for (it, name) in items.iter().zip(local_names(items)) {
+        let Some(name) = name else { anyhow::bail!("Not a file name: {}", crate::names::shown(&s(it.get("path")))) };
         let p = dir.join(&name);
         if crate::util::truthy(it.get("isDir")) {
             std::fs::create_dir_all(&p)?;
@@ -126,7 +118,7 @@ pub struct DropWatch {
 
 /// Starts watching before the drag begins.
 pub fn watch_drop(first: &Value, since: SystemTime, home: &Path) -> DropWatch {
-    let name = remote_name(first);
+    let name = local_names(std::slice::from_ref(first)).pop().flatten().unwrap_or_default();
     let is_dir = crate::util::truthy(first.get("isDir"));
     let found: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let root = drag_root();

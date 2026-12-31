@@ -9,6 +9,17 @@ use std::time::Duration;
 
 pub type Obj = Map<String, Value>;
 
+/// Can this be the name or address of a host? It ends up in arguments of
+/// other programs and in exported files, so nothing that means something there.
+pub fn host_ok(h: &str) -> bool {
+    !h.is_empty() && h.len() <= 253 && !h.starts_with('-') && !h.contains(|c: char| c.is_whitespace() || c.is_control() || ";&|<>^\"'`$(){}\\/?#@,=".contains(c))
+}
+
+/// One line without control characters.
+pub fn one_line(v: &str) -> String {
+    v.replace("\r\n", " ").chars().map(|c| if c.is_control() || c == '\u{2028}' || c == '\u{2029}' { ' ' } else { c }).collect()
+}
+
 pub fn uid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -129,9 +140,17 @@ pub fn read_json(file: &Path) -> Option<Value> {
 /// were just written; on Windows a rename over such a file then fails with a
 /// sharing violation. Retry for a moment instead of losing the save.
 pub fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry(|| fs::rename(from, to))
+}
+
+pub fn remove_retry(file: &Path) -> std::io::Result<()> {
+    retry(|| fs::remove_file(file))
+}
+
+fn retry(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut i = 0u64;
     loop {
-        match fs::rename(from, to) {
+        match f() {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let transient = e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33));
@@ -148,6 +167,18 @@ pub fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Error text for the UI: the message of the error chain's head.
 pub fn err_text(e: &anyhow::Error) -> String {
     e.to_string()
+}
+
+/// The build number of Windows (the terminal treats its ConPTY by it).
+pub fn windows_build() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok()?;
+        key.get_value::<String, _>("CurrentBuildNumber").ok()?.parse().ok()
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 #[cfg(test)]

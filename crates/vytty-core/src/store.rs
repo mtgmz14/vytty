@@ -149,21 +149,70 @@ impl Store {
         Ok(())
     }
 
-    /// "[host]:port" -> "SHA256:..."
-    pub fn known_host(&self, host_id: &str) -> Option<String> {
-        read_json(&self.paths.known_hosts)?.get(host_id)?.as_str().map(String::from)
+    /// The saved keys of a host. The file has "[host]:port": "SHA256:..." (all
+    /// that versions before 0.20 know) and "[host]:port ssh-ed25519": "SHA256:..."
+    /// for each key whose type is known.
+    pub fn known_keys(&self, host_id: &str) -> Vec<KnownKey> {
+        let Some(Value::Object(all)) = read_json(&self.paths.known_hosts) else { return vec![] };
+        let mut keys: Vec<KnownKey> = vec![];
+        let mut untyped = vec![];
+        for (k, v) in &all {
+            let Some(fp) = v.as_str() else { continue };
+            match known_key_id(k, host_id) {
+                Some(Some(alg)) => keys.push(KnownKey { alg: Some(alg), fingerprint: fp.to_string() }),
+                Some(None) => untyped.push(fp.to_string()),
+                None => {}
+            }
+        }
+        for fingerprint in untyped {
+            if !keys.iter().any(|k| k.fingerprint == fingerprint) {
+                keys.push(KnownKey { alg: None, fingerprint });
+            }
+        }
+        keys
     }
 
-    pub fn save_known_host(&self, host_id: &str, fingerprint: &str) -> Result<()> {
+    /// `replace`: the user accepted a new key, the old ones are not trusted any more.
+    pub fn save_known_key(&self, host_id: &str, alg: &str, fingerprint: &str, replace: bool) -> Result<()> {
         let _g = self.known_hosts_lock.lock().unwrap();
         let mut all = match read_json(&self.paths.known_hosts) {
             Some(Value::Object(m)) => m,
             _ => Map::new(),
         };
+        if replace {
+            all.retain(|k, _| known_key_id(k, host_id).is_none());
+        }
         all.insert(host_id.to_string(), json!(fingerprint));
+        all.insert(format!("{host_id} {alg}"), json!(fingerprint));
         write_json(&self.paths.known_hosts, &Value::Object(all))?;
         Ok(())
     }
+}
+
+/// A saved host key; `alg` is unknown for keys saved before 0.20.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownKey {
+    pub alg: Option<String>,
+    pub fingerprint: String,
+}
+
+impl std::fmt::Display for KnownKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.alg {
+            Some(a) => write!(f, "{a} {}", self.fingerprint),
+            None => f.write_str(&self.fingerprint),
+        }
+    }
+}
+
+/// Is `key` an entry of this host? Some(type), if it has one. Older versions
+/// saved the host as it was typed, so upper and lower case are the same.
+fn known_key_id(key: &str, host_id: &str) -> Option<Option<String>> {
+    let (host, alg) = match key.split_once(' ') {
+        Some((h, a)) => (h, Some(a.to_string())),
+        None => (key, None),
+    };
+    host.eq_ignore_ascii_case(host_id).then_some(alg)
 }
 
 #[cfg(test)]
@@ -196,8 +245,27 @@ mod tests {
         assert_eq!(store.get_sessions(), json!({"folders": [], "sessions": [], "credentials": []}));
         store.save_sessions(&json!({"sessions": [{"id": "a"}]})).unwrap();
         assert_eq!(store.get_sessions()["sessions"][0]["id"], json!("a"));
-        store.save_known_host("[h]:22", "SHA256:x").unwrap();
-        assert_eq!(store.known_host("[h]:22").as_deref(), Some("SHA256:x"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn known_keys_of_a_host() {
+        let dir = std::env::temp_dir().join(format!("vytty-store-{}", crate::util::uid()));
+        let store = Store::new(Paths::new(dir.clone()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written by 0.19: no type, the host as it was typed.
+        std::fs::write(&store.paths.known_hosts, r#"{"[SRV.lan]:22":"SHA256:old","[srv.lan]:2222":"SHA256:other"}"#).unwrap();
+        let key = |alg: Option<&str>, fp: &str| KnownKey { alg: alg.map(String::from), fingerprint: fp.into() };
+        assert_eq!(store.known_keys("[srv.lan]:22"), vec![key(None, "SHA256:old")]);
+        store.save_known_key("[srv.lan]:22", "ssh-ed25519", "SHA256:old", false).unwrap();
+        assert_eq!(store.known_keys("[srv.lan]:22"), vec![key(Some("ssh-ed25519"), "SHA256:old")]);
+        store.save_known_key("[srv.lan]:22", "ssh-rsa", "SHA256:second", false).unwrap();
+        assert_eq!(store.known_keys("[srv.lan]:22").len(), 2);
+        // A changed key was accepted: only the new one counts.
+        store.save_known_key("[srv.lan]:22", "ssh-ed25519", "SHA256:new", true).unwrap();
+        assert_eq!(store.known_keys("[srv.lan]:22"), vec![key(Some("ssh-ed25519"), "SHA256:new")]);
+        assert_eq!(store.known_keys("[srv.lan]:2222"), vec![key(None, "SHA256:other")], "another port is another server");
+        assert!(store.known_keys("[srv]:22").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

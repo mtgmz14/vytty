@@ -1,7 +1,7 @@
 'use strict';
 // Settings dialog. Changes apply live and are saved immediately.
 (() => {
-  const { el, help, icon, modal, confirmBox, inputBox, toast, uid, debounce } = UI;
+  const { el, pressable, help, icon, modal, confirmBox, inputBox, toast, uid, debounce } = UI;
 
   const SAMPLE = [
     'admin@web-01:~$ systemctl status nginx',
@@ -26,33 +26,32 @@
     '*Dec  9 10:14:02.113: %LINK-3-UPDOWN: Interface GigabitEthernet1/0/7, changed state to down',
   ].join('\n');
 
-  // Render ANSI SGR text as HTML using the current theme's palette.
-  function ansiToHtml(text) {
+  // ANSI SGR text as nodes, in the colours of the current theme.
+  function ansiNodes(text) {
     const th = App.theme.term;
     const pal = [th.black, th.red, th.green, th.yellow, th.blue, th.magenta, th.cyan, th.white, th.brightBlack, th.brightRed, th.brightGreen, th.brightYellow, th.brightBlue, th.brightMagenta, th.brightCyan, th.brightWhite];
-    const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-    let out = '';
-    let open = false;
-    const parts = text.split(/\x1b\[([\d;]*)m/);
-    for (let i = 0; i < parts.length; i++) {
-      if (i % 2 === 0) { out += esc(parts[i]); continue; }
-      if (open) { out += '</span>'; open = false; }
-      const codes = parts[i].split(';').map(Number);
-      if (codes.length === 1 && codes[0] === 0) continue;
-      const css = [];
-      for (const c of codes) {
-        if (c === 1) css.push('font-weight:700');
-        else if (c === 2) css.push('opacity:.6');
-        else if (c === 3) css.push('font-style:italic');
-        else if (c === 4) css.push('text-decoration:underline');
-        else if (c === 7) css.push(`background:${th.foreground};color:${th.background}`);
-        else if (c >= 30 && c <= 37) css.push(`color:${pal[c - 30]}`);
-        else if (c >= 90 && c <= 97) css.push(`color:${pal[c - 82]}`);
+    const out = [];
+    let style = null;
+    text.split(/\x1b\[([\d;]*)m/).forEach((part, i) => {
+      if (i % 2 === 0) {
+        if (part) out.push(style ? el('span', { style, text: part }) : part);
+        return;
       }
-      out += `<span style="${css.join(';')}">`;
-      open = true;
-    }
-    return out + (open ? '</span>' : '');
+      style = null;
+      const codes = part.split(';').map(Number);
+      if (codes.length === 1 && codes[0] === 0) return;
+      style = {};
+      for (const c of codes) {
+        if (c === 1) style.fontWeight = '700';
+        else if (c === 2) style.opacity = '.6';
+        else if (c === 3) style.fontStyle = 'italic';
+        else if (c === 4) style.textDecoration = 'underline';
+        else if (c === 7) Object.assign(style, { background: th.foreground, color: th.background });
+        else if (c >= 30 && c <= 37) style.color = pal[c - 30];
+        else if (c >= 90 && c <= 97) style.color = pal[c - 82];
+      }
+    });
+    return out;
   }
 
   const INSTALL_LABEL = {
@@ -80,11 +79,12 @@
       const t = token.value.trim();
       if (!t) return true;
       if (!App.vault.unlocked) { show('Unlock the vault (status bar) to store the token.', 'danger'); return false; }
-      await vytty.vault.set('integration:netbox', { token: t });
+      try { await vytty.vault.set('integration:netbox', { token: t }); } catch (e) { show(`Token not saved: ${e.message}`, 'danger'); return false; }
       token.value = '';
       token.placeholder = 'Saved in the vault - leave empty to keep it';
       return true;
     };
+    token.addEventListener('change', saveToken); // Enter, or leaving the field
     const busy = (btn, on) => { btn.disabled = on; };
     const testBtn = el('button.btn', { type: 'button' }, 'Test connection');
     const syncBtn = el('button.btn.primary', { type: 'button' }, 'Sync now');
@@ -120,6 +120,7 @@
         field('Protocol', select('integrations.netbox.protocol', [['ssh', 'SSH'], ['telnet', 'Telnet']])),
         field('Username', text('integrations.netbox.username', { placeholder: 'optional' }))),
       check('integrations.netbox.includeVMs', 'Include virtual machines'),
+      field('Virtual machine filter', text('integrations.netbox.vmFilter', { placeholder: 'status=active' }), 'NetBox API query parameters'),
       el('div.btn-row', testBtn, syncBtn),
       status,
       nb.lastSync ? el('p.muted', { text: `Last sync: ${new Date(nb.lastSync).toLocaleString()}` }) : null);
@@ -162,9 +163,24 @@
         const args = el('input.input.mono', { type: 'text', value: t.args || '', placeholder: '{host} {port} {user}', spellcheck: false });
         const upd = () => { t.name = name.value; if (t.type !== 'url') t.path = prog.value.trim(); t.args = args.value; saveTools(); };
         [name, prog, args].forEach((n) => n.addEventListener('input', upd));
+        const on = el('input', { type: 'checkbox', checked: t.enabled !== false, title: 'In the menus', on: { change: () => { t.enabled = on.checked; saveTools(); } } });
+        // The rest: which sessions it is for, and arguments only with a user name.
+        const more = el('button.icon-btn', { type: 'button', title: 'More', on: { click: () => {
+          const r = more.getBoundingClientRect();
+          const of = t.protocols || ['ssh', 'telnet'];
+          UI.contextMenu(r.left - 160, r.bottom + 2, [
+            { header: 'For sessions' },
+            ...[['ssh', 'SSH'], ['telnet', 'Telnet']].map(([p, l]) => ({ label: l, checked: of.includes(p), action: () => { t.protocols = of.includes(p) ? of.filter((x) => x !== p) : [...of, p]; saveTools(); } })),
+            t.type === 'url' ? null : '-',
+            t.type === 'url' ? null : { label: 'Arguments with a user name…', action: async () => {
+              const a = await inputBox('Arguments with a user name', 'Added when the session has a user name', { value: t.userArgs || '', placeholder: '-l {user}' });
+              if (a) { t.userArgs = a.value.trim(); saveTools(); }
+            } },
+          ]);
+        } } }, icon('more', 14));
         const browse = el('button.icon-btn', { type: 'button', title: 'Browse…', disabled: t.type === 'url', on: { click: async () => { const p = await vytty.dialog.openFile({ title: 'Program' }); if (p) { prog.value = p; upd(); } } } }, icon('folder', 14));
         const del = el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => { tools.splice(tools.indexOf(t), 1); saveTools(); renderTools(); } } }, icon('trash', 14));
-        return el('div.tool-row', name, prog, args, browse, del);
+        return el('div.tool-row', on, name, prog, args, browse, more, del);
       }) : [el('p.muted', { text: 'No tools yet.' })]));
     };
     renderTools();
@@ -195,6 +211,7 @@
       let o = s;
       for (const k of keys.slice(0, -1)) o = o[k];
       o[keys[keys.length - 1]] = value;
+      if (path === 'fontSize') s.zoom = 0;
       save();
     };
     const get = (path) => path.split('.').reduce((o, k) => (o ? o[k] : undefined), s);
@@ -217,18 +234,30 @@
       inp.addEventListener('input', () => set(path, cast(inp.value)));
       return inp;
     };
-    const num = (path, min, max) => text(path, { type: 'number', min, max }, (v) => Math.max(min, Math.min(max, Number(v) || min)));
+    // Counts when it is complete (Enter, or leaving the field): half a number
+    // is another number. Then the field shows what is really used.
+    const num = (path, min, max, props = {}) => {
+      const inp = el('input.input', { type: 'number', value: get(path) ?? '', min, max, ...props });
+      const commit = () => {
+        const v = inp.value.trim() === '' || !Number.isFinite(Number(inp.value)) ? get(path) : Math.max(min, Math.min(max, Number(inp.value)));
+        inp.value = v;
+        if (v !== get(path)) set(path, v);
+      };
+      inp.addEventListener('change', commit);
+      return inp;
+    };
 
     const sections = {};
 
     // ----------------------------------------------------- appearance
     sections.Appearance = () => {
       const grid = el('div.theme-grid');
-      const paint = () => grid.replaceChildren(...Object.entries(App.themes).map(([id, th]) => el(`div.theme-card${s.theme === id ? '.sel' : ''}`, {
-        on: { click: async () => { await App.setTheme(id); paint(); } },
-      }, el('div.preview', { style: { background: th.term.background, color: th.term.foreground },
-        html: `<span style="color:${th.term.green}">user@host</span>:<span style="color:${th.term.blue}">~</span>$ ls<br><span style="color:${th.term.blue}">docs</span>  <span style="color:${th.term.green}">run.sh</span>  <span style="color:${th.term.red}">db.tgz</span>` }),
-      el('div.tname', { text: th.name, style: { background: th.ui.panel, color: th.ui.text } }))));
+      const ink = (th, c, text) => el('span', { style: { color: th.term[c] }, text });
+      const paint = () => grid.replaceChildren(...Object.entries(App.themes).map(([id, th]) => pressable(el(`div.theme-card${s.theme === id ? '.sel' : ''}`, {
+        on: { click: async () => { await App.setTheme(id); paint(); [...grid.children].find((c) => c.classList.contains('sel'))?.focus(); } },
+      }, el('div.preview', { style: { background: th.term.background, color: th.term.foreground } },
+        ink(th, 'green', 'user@host'), ':', ink(th, 'blue', '~'), '$ ls', el('br'), ink(th, 'blue', 'docs'), '  ', ink(th, 'green', 'run.sh'), '  ', ink(th, 'red', 'db.tgz')),
+      el('div.tname', { text: th.name, style: { background: th.ui.panel, color: th.ui.text } })))));
       paint();
       const styles = el('div.segmented', Object.entries(VYTTY_UI_STYLES).map(([id, st]) => el(`button${(s.uiStyle || 'minimal') === id ? '.active' : ''}`, {
         type: 'button', title: st.desc, on: { click: async () => { await App.setStyle(id); rerender(); } },
@@ -236,12 +265,12 @@
       return [
         el('h3', { text: 'Appearance' }),
         el('h4', { text: 'Interface' }), styles,
-        el('h4', { text: 'Colours' }), grid,
+        el('h4', { text: 'Colors' }), grid,
         el('h4', { text: 'Terminal font' }),
         el('div.field-row',
           field('Font family', text('fontFamily'), 'Any installed monospace font, comma separated fallbacks'),
           field('Size', num('fontSize', 8, 32)),
-          field('Line height', text('lineHeight', { type: 'number', step: 0.05, min: 1, max: 2 }, (v) => Number(v) || 1))),
+          field('Line height', num('lineHeight', 1, 2, { step: 0.05 }))),
         el('div.field-row',
           field('Cursor', select('cursorStyle', [['block', 'Block'], ['bar', 'Bar'], ['underline', 'Underline']])),
           field('Scrollback lines', num('scrollback', 1000, 500000))),
@@ -346,7 +375,13 @@
       const preview = el('div.hl-preview', { style: { background: App.theme.term.background, color: App.theme.term.foreground } });
       const profileSel = el('select.input', Object.entries(VyttyHighlight.PROFILES).map(([k, n]) => el('option', { value: k, text: n })));
       profileSel.value = s.highlight.defaultProfile;
-      const refresh = () => { preview.innerHTML = ansiToHtml(VyttyHighlight.preview(SAMPLE, profileSel.value, s.highlight.customRules)); };
+      // A rule is tried out before it is used (highlight.js).
+      const refresh = debounce(async () => {
+        await VyttyHighlight.check(s.highlight.customRules);
+        rulesBox.querySelectorAll('.rule-row').forEach((n) => n._mark());
+        draw();
+      }, 200);
+      const draw = () => { preview.replaceChildren(...ansiNodes(VyttyHighlight.preview(SAMPLE, profileSel.value, s.highlight.customRules))); };
       profileSel.addEventListener('change', () => { set('highlight.defaultProfile', profileSel.value); refresh(); });
 
       const rulesBox = el('div');
@@ -358,17 +393,26 @@
           const pat = el('input.input.mono', { type: 'text', value: r.pattern || '', placeholder: 'Regex, e.g. \\bORDER-\\d+\\b', spellcheck: false });
           const style = el('select.input', styleOptions.map((o) => el('option', { value: o, text: o })));
           style.value = r.style || 'yellow';
+          const same = el(`button.icon-btn${/i/.test(r.flags || 'i') ? '' : '.on'}`, { type: 'button', title: 'Match case', on: { click: () => { r.flags = /i/.test(r.flags || 'i') ? (r.flags || '').replace('i', '') || 'm' : `${r.flags.replace('m', '')}i`; same.classList.toggle('on'); save(); refresh(); } } }, el('span.lbl', { text: 'Aa' }));
+          const mark = () => {
+            let why = '';
+            try { new RegExp(pat.value); } catch (e) { why = e.message; }
+            if (!why && VyttyHighlight.tooSlow(r)) why = 'Not used: this pattern takes too long on some lines';
+            pat.style.borderColor = why ? 'var(--danger)' : '';
+            pat.title = why;
+          };
           const upd = () => {
             Object.assign(r, { enabled: en.checked, name: name.value, pattern: pat.value, style: style.value });
-            try { new RegExp(pat.value); pat.style.borderColor = ''; } catch { pat.style.borderColor = 'var(--danger)'; }
+            mark();
             save();
             refresh();
           };
           [en, name, pat, style].forEach((n) => n.addEventListener('input', upd));
-          return el('div.rule-row', en, name, pat, style, el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => { s.highlight.customRules.splice(s.highlight.customRules.indexOf(r), 1); save(); renderRules(); refresh(); } } }, icon('trash', 14)));
+          return Object.assign(el('div.rule-row', en, name, pat, same, style, el('button.icon-btn', { type: 'button', title: 'Remove', on: { click: () => { s.highlight.customRules.splice(s.highlight.customRules.indexOf(r), 1); save(); renderRules(); refresh(); } } }, icon('trash', 14))), { _mark: mark });
         }));
       };
       renderRules();
+      draw();
       refresh();
       const enabled = check('highlight.enabled', 'Enable syntax highlighting');
       return [
@@ -389,7 +433,7 @@
         el('h3', { text: 'Session logging' }),
         check('logging.enabled', 'Log session output', 'One file per host and day: hostname#YYYY-MM-DD.log. The hostname is read from the prompt (e.g. user@host:~$, R1#), so all sessions to the same host that day append to the same file, with open/close markers. Without a recognised prompt the session\'s address is used. Escape codes are stripped.'),
         field('Log folder', el('div.with-btn', dir, el('button.btn', { type: 'button', on: { click: async () => { const p = await vytty.dialog.openDir(); if (p) { dir.value = p; set('logging.dir', p); } } } }, 'Browse'),
-          el('button.btn', { type: 'button', on: { click: () => vytty.logs.open() } }, 'Open')), 'Leave empty for the data folder'),
+          el('button.btn', { type: 'button', on: { click: () => App.openLogs() } }, 'Open')), 'Leave empty for the data folder'),
         check('logging.timestamps', 'Prefix every line with a timestamp [HH:MM:SS]'),
         check('logging.sessionTag', 'Prefix every line with the session name', '(keeps parallel sessions readable)'),
       ];
@@ -402,7 +446,9 @@
       el('div.field-row',
         field('Keepalive interval (seconds, 0 = off)', num('ssh.keepaliveInterval', 0, 3600)),
         field('Connect timeout (ms)', num('ssh.readyTimeout', 3000, 120000))),
-      check('ssh.legacyAlgorithms', 'Allow legacy algorithms by default', '(new sessions)'),
+      check('ssh.legacyAlgorithms', 'Allow legacy algorithms by default', 'For sessions that do not say otherwise'),
+      el('h4', { text: 'Telnet and serial' }),
+      check('telnet.autoLogin', 'Auto-login: answer Username/Password prompts', 'For sessions that do not say otherwise'),
     ];
 
     // ----------------------------------------------------------- vault
@@ -464,7 +510,7 @@
       el('h3', { text: 'About Vytty' }),
       el('div.kv',
         el('span.k', { text: 'Version' }), el('span.v', { text: App.info.version }),
-        el('span.k', { text: 'Data folder' }), el('span.v', el('a', { href: '#', text: App.info.dataDir, on: { click: (e) => { e.preventDefault(); vytty.openPath(App.info.dataDir); } } }), App.DataFolder.button()),
+        el('span.k', { text: 'Data folder' }), el('span.v', el('a', { href: '#', text: App.info.dataDir, on: { click: (e) => { e.preventDefault(); vytty.openPath(App.info.dataDir).catch((x) => toast(x.message, 'error')); } } }), App.DataFolder.button()),
         el('span.k', { text: 'Log folder' }), el('span.v', { text: App.info.logDir }),
         el('span.k', { text: 'Serial support' }), el('span.v', { text: App.info.capabilities.serial ? 'yes' : 'no' }),
         el('span.k', { text: 'Local shells' }), el('span.v', { text: App.info.capabilities.local ? 'yes' : 'no' }),
@@ -535,8 +581,9 @@
 
   async function importSessions() {
     try {
-      const data = await vytty.sessions.importRead();
-      if (!data) return;
+      const file = await vytty.sessions.importRead();
+      if (!file) return;
+      const data = { ...file, ...VyttyClean.tree(file, uid) };
       const groups = VyttySettings.groups(data.settings);
       const sessions = data.sessions?.length || 0;
       const folders = data.folders?.length || 0;
@@ -560,7 +607,12 @@
       });
       if (!ok) return;
       const patch = choices?.patch() || {};
-      if (tree.checked) await addSessions(data);
+      if (tree.checked) {
+        // The password first: a wrong one must not leave half an import behind.
+        const password = data.secrets && App.vault.unlocked ? await exportPassword(data.secrets) : '';
+        if (password === null) return;
+        await addSessions(data, password);
+      }
       if (Object.keys(patch).length) {
         const next = VyttySettings.merge(App.settings, patch);
         await vytty.settings.save(next);
@@ -568,14 +620,37 @@
         App.applyTheme();
         App.emit('settings');
         App.emit('layout');
-        toast(tree.checked ? `Imported ${sessions} sessions and settings` : 'Imported settings', 'ok');
+        toast(tree.checked ? `Imported ${App.count(sessions, 'session')} and settings` : 'Imported settings', 'ok');
       } else {
-        toast(`Imported ${sessions} sessions`, 'ok');
+        toast(`Imported ${App.count(sessions, 'session')}`, 'ok');
       }
     } catch (e) { toast(e.message, 'error'); }
   }
 
-  async function addSessions(data) {
+  // The password the file was exported with, checked; '' for an import without
+  // the passwords, null to cancel.
+  async function exportPassword(secrets) {
+    const pw = el('input.input', { type: 'password', autofocus: true, spellcheck: false });
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
+    return modal({
+      title: 'Import passwords',
+      body: [err, el('label.field', el('span', { text: 'Export password used for this file' }), pw)],
+      buttons: [
+        { label: 'Import without passwords', value: '', left: true },
+        { label: 'Cancel', value: null },
+        { label: 'Import', primary: true, result: () => pw.value, validate: async () => {
+          try { await vytty.sessions.checkSecrets(secrets, pw.value); return true; } catch (e) {
+            err.textContent = e.message;
+            err.classList.remove('hidden');
+            pw.select();
+            return false;
+          }
+        } },
+      ],
+    });
+  }
+
+  async function addSessions(data, password) {
     const folderMap = {};
     const idMap = {};
     for (const f of data.folders || []) folderMap[f.id] = uid();
@@ -597,16 +672,11 @@
       const ns = App.session(idMap[s.id]);
       if (ns && s.credentialId && s.credentialId !== 'none') ns.credentialId = credMap[s.credentialId] || null;
     }
-    if (data.secrets) {
-      if (!App.vault.unlocked) toast('Vault locked - passwords were not imported', 'error');
-      else {
-        const r = await inputBox('Import passwords', 'Export password used for this file', { password: true });
-        if (r && r.value) {
-          try { await vytty.sessions.importSecrets(data.secrets, r.value, idMap); } catch (e) { toast(e.message, 'error'); }
-        }
-      }
-    }
     await App.saveTree();
+    if (data.secrets && !App.vault.unlocked) toast('Vault locked - passwords were not imported', 'error');
+    if (password) {
+      try { await vytty.sessions.importSecrets(data.secrets, password, idMap); } catch (e) { toast(`Passwords not imported: ${e.message}`, 'error', 0); }
+    }
   }
 
   // Attach passwords in bulk. The user pastes one session per line:
@@ -677,5 +747,5 @@
   }
 
   App.on('open-settings', (sec) => openSettings(sec));
-  App.Settings = { open: openSettings, ansiToHtml };
+  App.Settings = { open: openSettings };
 })();

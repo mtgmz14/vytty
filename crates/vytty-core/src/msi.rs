@@ -24,6 +24,86 @@ pub fn staging_dir() -> PathBuf {
     std::env::temp_dir().join("vytty-update")
 }
 
+/// A verified package, held open until msiexec is done with it: msiexec runs as
+/// administrator, so nobody may change or replace the file in between. Vytty
+/// quits before that, so the handle is passed on to the processes it starts.
+pub struct Held(std::fs::File);
+
+/// The value of the handle, for the Vytty that starts afterwards.
+#[cfg(windows)]
+const LOCK_VAR: &str = "VYTTY_MSI_LOCK";
+
+impl Held {
+    /// From now on others may only read the file, not write, rename or delete it.
+    pub fn open(file: &Path) -> std::io::Result<Held> {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            o.share_mode(FILE_SHARE_READ);
+        }
+        Ok(Held(o.open(file)?))
+    }
+
+    /// SHA-256 of what is in the file, read through this very handle.
+    pub fn sha256(&mut self) -> std::io::Result<String> {
+        use sha2::Digest;
+        use std::io::{Read, Seek};
+        self.0.rewind()?;
+        let mut hash = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            match self.0.read(&mut buf)? {
+                0 => return Ok(hex::encode(hash.finalize())),
+                n => hash.update(&buf[..n]),
+            }
+        }
+    }
+
+    /// What `c` starts holds the file as well.
+    #[cfg(windows)]
+    pub fn pass_on(&self, c: &mut Command) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        let h = self.0.as_raw_handle();
+        unsafe { SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.map_err(std::io::Error::other)?;
+        c.env(LOCK_VAR, (h as usize).to_string());
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn pass_on(&self, _c: &mut Command) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Lets go of the package this Vytty was installed from, so it can be deleted.
+/// The handle came along from the previous version; it is closed only when it
+/// really is one of a package in `staging`.
+#[cfg(windows)]
+pub fn let_go(staging: &Path) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS};
+    let Some(n) = std::env::var(LOCK_VAR).ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+    std::env::remove_var(LOCK_VAR);
+    let h = HANDLE(n as *mut std::ffi::c_void);
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetFinalPathNameByHandleW(h, &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return;
+    }
+    let path = key(&String::from_utf16_lossy(&buf[..len]));
+    let folder = staging.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if path.ends_with(".msi") && path.split('/').any(|p| p == folder) {
+        let _ = unsafe { CloseHandle(h) };
+    }
+}
+
+#[cfg(not(windows))]
+pub fn let_go(_staging: &Path) {}
+
 /// The folders Windows Installer has on record for the Vytty package
 /// (normally C:\Program Files\Vytty).
 #[cfg(windows)]
@@ -134,6 +214,24 @@ mod tests {
         assert_eq!(conf["bundle"]["windows"]["webviewInstallMode"]["type"], "skip");
     }
 
+    /// The handle comes back as a number; only one of our packages is closed.
+    #[cfg(windows)]
+    #[test]
+    fn the_next_version_lets_go_of_the_package() {
+        use std::os::windows::io::IntoRawHandle;
+        let staging = std::env::temp_dir().join(format!("vytty-staging-{}", crate::util::uid()));
+        std::fs::create_dir_all(staging.join("x")).unwrap();
+        let msi = staging.join("x").join("Vytty-1.0.0.msi");
+        std::fs::write(&msi, b"package").unwrap();
+        let raw = Held::open(&msi).unwrap().0.into_raw_handle() as usize;
+        std::env::set_var(LOCK_VAR, raw.to_string());
+        let_go(Path::new("elsewhere"));
+        assert!(std::fs::remove_file(&msi).is_err());
+        std::env::set_var(LOCK_VAR, raw.to_string());
+        let_go(&staging);
+        std::fs::remove_dir_all(&staging).unwrap();
+    }
+
     #[test]
     fn command_line() {
         let l = cmd_line(42);
@@ -158,7 +256,10 @@ mod tests {
     let msiexec_done = me.with_file_name("msiexec.txt").exists();
     std::thread::sleep(std::time::Duration::from_millis(800));
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let text = format!("{}\n{}\n{}\n", args.join("|"), std::env::current_dir().unwrap().display(), msiexec_done);
+    let msi = std::env::var_os("VYTTY_MSI").unwrap();
+    let writable = std::fs::OpenOptions::new().write(true).open(&msi).is_ok() || std::fs::rename(&msi, me.with_extension("moved")).is_ok();
+    let content = std::fs::read_to_string(&msi).unwrap_or_default();
+    let text = format!("{}\n{}\n{}\n{writable}\n{content}\n", args.join("|"), std::env::current_dir().unwrap().display(), msiexec_done);
     std::fs::write(me.with_extension("tmp"), text).unwrap();
     std::fs::rename(me.with_extension("tmp"), me.with_extension("txt")).unwrap();
 }
@@ -180,7 +281,14 @@ mod tests {
         std::fs::copy(&fake, &exe).unwrap();
         std::fs::write(&msi, b"package").unwrap();
 
-        let mut child = install_command_with(Path::new(r"C:\Windows\System32\cmd.exe"), &msiexec, &msi, &exe, 4242).spawn().unwrap();
+        let mut held = Held::open(&msi).unwrap();
+        assert_eq!(held.sha256().unwrap(), hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"package")));
+        assert!(std::fs::write(&msi, b"other").is_err() && std::fs::remove_file(&msi).is_err(), "nobody else can change it");
+        let mut cmd = install_command_with(Path::new(r"C:\Windows\System32\cmd.exe"), &msiexec, &msi, &exe, 4242);
+        held.pass_on(&mut cmd).unwrap();
+        let mut child = cmd.spawn().unwrap();
+        // Vytty quits here.
+        drop(held);
         let end = Instant::now() + Duration::from_secs(60);
         let status = loop {
             if let Some(s) = child.try_wait().unwrap() {
@@ -202,6 +310,7 @@ mod tests {
         let m = std::fs::read_to_string(dir.join("msiexec.txt")).unwrap();
         let m: Vec<&str> = m.lines().collect();
         assert_eq!(m[0], format!("/i|{}|/passive|/norestart", msi.display()), "msiexec got {m:?}");
+        assert_eq!((m[3], m[4]), ("false", "package"), "msiexec reads the package and nobody can change it");
         let v = std::fs::read_to_string(&started).unwrap();
         let v: Vec<&str> = v.lines().collect();
         assert_eq!(v[0], "--vytty-wait-pid=4242", "Vytty got {v:?}");

@@ -20,8 +20,10 @@ use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use regex::Regex;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 const PBKDF_ITERATIONS: u32 = 100_000;
 
@@ -254,6 +256,12 @@ fn hex_rgb(c: &str) -> Option<(f64, f64, f64)> {
     Some((((v >> 16) & 255) as f64, ((v >> 8) & 255) as f64, (v & 255) as f64))
 }
 
+/// A colour and nothing else: it ends up in the styles of the window.
+fn color(v: &Value) -> Option<String> {
+    static COLOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|rgba?\([0-9.,% ]+\))$").unwrap());
+    v.as_str().map(str::trim).filter(|c| COLOR.is_match(c)).map(String::from)
+}
+
 /// `a` moved towards `b` by `t` (0..1), as #rrggbb.
 fn mix(a: &str, b: &str, t: f64) -> String {
     let (Some(x), Some(y)) = (hex_rgb(a), hex_rgb(b)) else { return a.to_string() };
@@ -264,17 +272,18 @@ fn mix(a: &str, b: &str, t: f64) -> String {
 /// A Tabby colour scheme ({ name, foreground, background, cursor, colors[16] })
 /// as a Vytty theme: the terminal palette as it is, the window colours derived from it.
 fn color_theme(cs: &Value) -> Option<Value> {
-    let colors: Vec<String> = cs.get("colors")?.as_array()?.iter().filter_map(|c| c.as_str().map(String::from)).collect();
+    let colors: Vec<String> = cs.get("colors")?.as_array()?.iter().map_while(color).collect();
     if colors.len() < 16 {
         return None;
     }
-    let bg = s(cs.get("background"));
-    let fg = s(cs.get("foreground"));
+    let of = |k: &str| cs.get(k).and_then(color);
+    let bg = of("background")?;
+    let fg = of("foreground")?;
     let (r, g, b) = hex_rgb(&bg)?;
     hex_rgb(&fg)?;
     let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128.0;
-    let cursor = Some(s(cs.get("cursor"))).filter(|c| hex_rgb(c).is_some()).unwrap_or_else(|| fg.clone());
-    let selection = Some(s(cs.get("selection"))).filter(|c| !c.is_empty()).unwrap_or_else(|| format!("{}55", mix(&bg, &fg, 0.35)));
+    let cursor = of("cursor").unwrap_or_else(|| fg.clone());
+    let selection = of("selection").unwrap_or_else(|| format!("{}55", mix(&bg, &fg, 0.35)));
     let names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite"];
     let mut term = Map::new();
     term.insert("background".into(), json!(bg));
@@ -563,7 +572,9 @@ pub fn parse_with(data: &[u8], password: Option<&str>, keychain: &dyn Keychain) 
     res.insert("protected".into(), json!(vault_store.is_some() && !vault_open));
     res.insert("settings".into(), Value::Object(patch));
     res.insert("settingsList".into(), json!(list));
-    res.insert("warnings".into(), json!(notes_out));
+    if let Some(Value::Array(w)) = res.get_mut("warnings") {
+        w.extend(notes_out.iter().map(|n| json!(n)));
+    }
     Ok(res)
 }
 

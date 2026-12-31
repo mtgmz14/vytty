@@ -10,7 +10,7 @@
     const d = App.info.data;
     const loc = el('input.input', { type: 'text', value: d.location, spellcheck: false });
     const name = el('input.input', { type: 'text', value: d.name, spellcheck: false });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const show = (msg) => { err.textContent = msg; err.classList.toggle('hidden', !msg); };
     const browse = el('button.btn', { type: 'button', on: { click: async () => {
       try { const p = await vytty.dataDir.browse(loc.value.trim()); if (p) loc.value = p; } catch (e) { show(e.message); }
@@ -34,14 +34,15 @@
       ],
     });
     if (res !== 'ok' || !target) return;
+    if (target.existing && !(await confirmBox('Use existing data', `${target.dir} holds sessions and settings of Vytty already. Use them from now on?\n\n${d.location} / ${d.name} stays as it is.`, { okLabel: 'Use them' }))) return;
     const live = App.tabs.filter((t) => t.state === 'connected');
     if (live.length) {
-      const ok = await confirmBox('Move the data folder', `Vytty restarts to move its data to ${target}. ${live.length} connected session${live.length > 1 ? 's' : ''} will be closed. Continue?`, { okLabel: 'Restart' });
+      const ok = await confirmBox('Move the data folder', `Vytty restarts to ${target.existing ? 'use' : 'move its data to'} ${target.dir}. ${App.count(live.length, 'connected session')} will be closed. Continue?`, { okLabel: 'Restart' });
       if (!ok) return;
     }
     try {
       await App.saveSettings();
-      await vytty.dataDir.move(loc.value, name.value);
+      await vytty.dataDir.move(loc.value, name.value, target.existing);
       vytty.win.forceClose();
     } catch (e) { toast(e.message, 'error', 6000); }
   }
@@ -54,7 +55,7 @@
 
   App.on('booted', () => {
     const n = App.info.data && App.info.data.notice;
-    if (n) toast(n.text, n.ok ? 'ok' : 'error', n.ok ? 6000 : 12000);
+    if (n) toast(n.text, n.ok ? 'ok' : 'error', n.ok ? 6000 : 0);
   });
 
   App.DataFolder = { change, button };
