@@ -28,7 +28,7 @@ struct Rec {
 
 impl Rec {
     fn text(&self, id: &str) -> String {
-        self.events.lock().unwrap().iter().filter_map(|e| match e { Event::Data { id: i, data } if i == id => Some(data.clone()), _ => None }).collect()
+        self.events.lock().unwrap().iter().filter_map(|e| match e { Event::Data { id: i, data, .. } if i == id => Some(data.clone()), _ => None }).collect()
     }
     fn closed(&self, id: &str) -> Option<String> {
         self.events.lock().unwrap().iter().find_map(|e| match e { Event::Closed { id: i, reason } if i == id => Some(reason.clone()), _ => None })
@@ -77,7 +77,8 @@ fn harness(answers: &[(&str, Value)]) -> Harness {
     let ui = Ui::new(Arc::new(move |ev: Event| {
         if let Event::Prompt { req_id, kind, .. } = &ev {
             let answer = r2.answers.lock().unwrap().get(kind).cloned().unwrap_or(Value::Null);
-            if let Some(ui) = r2.ui.get().and_then(|w| w.upgrade()) {
+            // "wait": the question stays open.
+            if let Some(ui) = r2.ui.get().and_then(|w| w.upgrade()).filter(|_| answer != "wait") {
                 ui.reply(*req_id, answer);
             }
         }
@@ -109,14 +110,38 @@ fn secret(pw: &str) -> Map<String, Value> {
 
 // --------------------------------------------------------------- SSH server
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SshServer {
     prompt: String,
     forward: bool,
     live: Arc<AtomicUsize>,
+    /// Methods wanted one after the other; empty: just the password.
+    steps: Vec<MethodKind>,
+    /// The question of the keyboard-interactive method, and its answer.
+    question: (&'static str, &'static str),
+    /// Every answer the clients gave.
+    answers: Arc<Mutex<Vec<String>>>,
+    /// Bytes received on the shell.
+    received: Arc<AtomicUsize>,
 }
 
-struct SshConn(SshServer, std::collections::HashSet<ChannelId>);
+impl SshServer {
+    /// A step of a login in several steps: the next one, or done.
+    fn step(&self, done: &mut usize, kind: MethodKind, ok: bool) -> Auth {
+        let next = |i: usize| Some(MethodSet::from(&self.steps[i..i + 1]));
+        if self.steps.get(*done) != Some(&kind) || !ok {
+            return Auth::Reject { proceed_with_methods: next(*done), partial_success: false };
+        }
+        *done += 1;
+        if *done == self.steps.len() {
+            Auth::Accept
+        } else {
+            Auth::Reject { proceed_with_methods: next(*done), partial_success: true }
+        }
+    }
+}
+
+struct SshConn(SshServer, std::collections::HashSet<ChannelId>, usize);
 
 impl Drop for SshConn {
     fn drop(&mut self) {
@@ -127,7 +152,30 @@ impl Drop for SshConn {
 impl russh::server::Handler for SshConn {
     type Error = russh::Error;
 
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        let methods = if self.0.steps.is_empty() { MethodSet::from(&[MethodKind::Password][..]) } else { MethodSet::from(&self.0.steps[..1]) };
+        Ok(Auth::Reject { proceed_with_methods: Some(methods), partial_success: false })
+    }
+
+    async fn auth_publickey(&mut self, _user: &str, _key: russh::server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+        Ok(self.0.step(&mut self.2, MethodKind::PublicKey, true))
+    }
+
+    async fn auth_keyboard_interactive<'a>(&'a mut self, _user: &str, _sub: &str, response: Option<russh::server::Response<'a>>) -> Result<Auth, Self::Error> {
+        let Some(response) = response else {
+            let q = self.0.question.0;
+            return Ok(Auth::Partial { name: "Corp".into(), instructions: "Second factor\u{7}".into(), prompts: vec![(q.into(), false)].into() });
+        };
+        let answers: Vec<String> = response.map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
+        let ok = answers == [self.0.question.1];
+        self.0.answers.lock().unwrap().extend(answers);
+        Ok(self.0.step(&mut self.2, MethodKind::KeyboardInteractive, ok))
+    }
+
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if !self.0.steps.is_empty() {
+            return Ok(self.0.step(&mut self.2, MethodKind::Password, password == "secret"));
+        }
         if user == "admin" && password == "secret" {
             Ok(Auth::Accept)
         } else {
@@ -149,7 +197,13 @@ impl russh::server::Handler for SshConn {
     async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         // Echo on the shell only (forwarded channels carry their own data).
         if self.1.contains(&channel) {
+            self.0.received.fetch_add(data.len(), Ordering::SeqCst);
             match data {
+                // Output without an end.
+                b"flood\r" => {
+                    let h = session.handle();
+                    tokio::spawn(async move { while h.data(channel, vec![b'y'; 16 * 1024]).await.is_ok() {} });
+                }
                 // The shell exits: exit status, EOF, close.
                 b"exit\r" => {
                     session.exit_status_request(channel, 3)?;
@@ -193,23 +247,35 @@ impl russh::server::Handler for SshConn {
 }
 
 async fn ssh_server(prompt: &str, forward: bool) -> (SocketAddr, Arc<AtomicUsize>) {
-    let key = russh::keys::decode_secret_key(include_str!("data/host_ed25519"), None).unwrap();
+    let srv = SshServer { prompt: prompt.to_string(), forward, ..Default::default() };
+    let live = srv.live.clone();
+    (start_server(srv, vec![host_key()], 2 * 1024 * 1024).await, live)
+}
+
+fn host_key() -> russh::keys::PrivateKey {
+    russh::keys::decode_secret_key(include_str!("data/host_ed25519"), None).unwrap()
+}
+
+fn ecdsa_key() -> russh::keys::PrivateKey {
+    russh::keys::decode_secret_key(include_str!("data/host_ecdsa"), None).unwrap()
+}
+
+async fn start_server(srv: SshServer, keys: Vec<russh::keys::PrivateKey>, window_size: u32) -> SocketAddr {
     let config = Arc::new(russh::server::Config {
-        keys: vec![key],
+        keys,
+        window_size,
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::from_millis(0)),
         ..Default::default()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let live = Arc::new(AtomicUsize::new(0));
-    let srv = SshServer { prompt: prompt.to_string(), forward, live: live.clone() };
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else { break };
             srv.live.fetch_add(1, Ordering::SeqCst);
             let cfg = config.clone();
-            let h = SshConn(srv.clone(), Default::default());
+            let h = SshConn(srv.clone(), Default::default(), 0);
             tokio::spawn(async move {
                 if let Ok(running) = russh::server::run_stream(cfg, sock, h).await {
                     let _ = running.await;
@@ -217,7 +283,7 @@ async fn ssh_server(prompt: &str, forward: bool) -> (SocketAddr, Arc<AtomicUsize
             });
         }
     });
-    (addr, live)
+    addr
 }
 
 fn ssh_session(id: &str, addr: SocketAddr) -> Value {
@@ -234,7 +300,7 @@ async fn ssh_host_key_prompt_stored_password_echo_close() {
     h.mgr.open("c1".into(), json!({ "session": ssh_session("s1", addr), "cols": 100, "rows": 30 }));
     until("prompt", 10000, || h.rec.text("c1").contains("SW1#")).await;
     assert_eq!(h.rec.prompts("hostkey").len(), 1);
-    let known = h.mgr.store.known_host(&format!("[127.0.0.1]:{}", addr.port())).expect("host key remembered");
+    let known = h.mgr.store.known_keys(&format!("[127.0.0.1]:{}", addr.port())).first().map(|k| k.fingerprint.clone()).expect("host key remembered");
     assert!(known.starts_with("SHA256:"), "{known}");
     h.mgr.write("c1", "show ver\r");
     until("echo", 5000, || h.rec.text("c1").contains("show ver")).await;
@@ -429,12 +495,12 @@ async fn events_log_off_with_logging() {
 async fn ssh_changed_host_key_refused() {
     let (addr, _) = ssh_server("SW1#", false).await;
     let h = harness(&[("hostkey", json!(false))]);
-    h.mgr.store.save_known_host(&format!("[127.0.0.1]:{}", addr.port()), "SHA256:somethingelse").unwrap();
+    h.mgr.store.save_known_key(&format!("[127.0.0.1]:{}", addr.port()), "ssh-ed25519", "SHA256:somethingelse", true).unwrap();
     h.mgr.vault.set("s1", &secret("secret")).unwrap();
     h.mgr.open("c1".into(), json!({ "session": ssh_session("s1", addr) }));
     until("closed", 10000, || h.rec.closed("c1").is_some()).await;
     assert!(h.rec.closed("c1").unwrap().starts_with("Error"), "{:?}", h.rec.closed("c1"));
-    assert_eq!(h.rec.prompts("hostkey")[0]["previous"], json!("SHA256:somethingelse"), "the UI is told the key changed");
+    assert_eq!(h.rec.prompts("hostkey")[0]["previous"], json!("ssh-ed25519 SHA256:somethingelse"), "the UI is told the key changed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -450,6 +516,35 @@ async fn ssh_password_asked_and_retried() {
     assert_eq!(h.mgr.vault.get("s1").unwrap()["password"], json!("secret"), "the corrected password was saved");
     h.mgr.close("c1");
     until("closed", 5000, || h.rec.closed("c1").is_some()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_wrong_password_is_not_saved() {
+    let (addr, _) = ssh_server("SW1#", false).await;
+    let h = harness(&[("hostkey", json!(true)), ("secret", json!({ "value": "tpyo", "save": true }))]);
+    h.mgr.open("c1".into(), json!({ "session": ssh_session("s1", addr) }));
+    until("closed", 10000, || h.rec.closed("c1").is_some()).await;
+    assert!(!h.rec.prompts("secret").is_empty());
+    assert!(h.mgr.vault.get("s1").unwrap().is_empty(), "the server has not taken it");
+}
+
+/// A sync whose login the user cancels waits, and does not ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_without_a_password_asks_once() {
+    let (addr, _) = ssh_server("SW1#", false).await;
+    let h = harness(&[("hostkey", json!(true))]);
+    let job = json!({ "id": "j1", "spec": { "session": ssh_session("s1", addr) }, "remote": "/out", "local": h.dir.join("copy") });
+    h.mgr.sync_start(&job).unwrap();
+    let state = || h.rec.events.lock().unwrap().iter().rev().find_map(|e| match e { Event::SyncStatus { s, .. } => Some(s["state"].clone()), _ => None });
+    until("the cancelled login", 10000, || state() == Some(json!("login"))).await;
+    // The first try again used to come after 5 seconds.
+    tokio::time::sleep(Duration::from_millis(5600)).await;
+    let asked = h.rec.prompts("secret");
+    assert_eq!((asked.len(), state()), (1, Some(json!("login"))));
+    assert_eq!(asked[0]["for"], json!("Folder sync with sw1"));
+    // The user starts it again: it asks again.
+    h.mgr.sync_start(&job).unwrap();
+    until("the second question", 10000, || h.rec.prompts("secret").len() == 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -542,6 +637,8 @@ async fn telnet_naws_auto_login_and_utf8() {
     h.mgr.vault.set("t1", &secret("t3lnet")).unwrap();
     h.mgr.open("c1".into(), json!({ "session": { "id": "t1", "name": "r1", "protocol": "telnet", "host": "127.0.0.1", "port": port, "username": "netops" }, "cols": 100, "rows": 30 }));
     until("logged in", 10000, || h.rec.text("c1").contains("R1#")).await;
+    // A prompt is one when nothing follows it for 200 ms: typing at once would hide it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     h.mgr.write("c1", "ÿ");
     until("echo", 5000, || received.lock().unwrap().windows(2).any(|w| w == [0xc3, 0xbf])).await;
     let all = received.lock().unwrap().clone();
@@ -667,4 +764,166 @@ async fn serial_port_that_does_not_exist() {
     eprintln!("{}", lines.join("\n"));
     assert!(lines.iter().any(|l| l.contains("Opening /dev/vytty-no-such-port: 115200 baud, 8 data bits, no parity, 1 stop bit, no flow control")), "{lines:#?}");
     assert!(lines.iter().any(|l| l.contains("Hint: ") && l.contains("ports on this computer")), "{lines:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_login_in_several_steps() {
+    use MethodKind::{KeyboardInteractive as K, Password as P, PublicKey as Key};
+    for (steps, question) in [
+        (vec![P, Key], ("", "")),
+        (vec![K, Key], ("Password: ", "secret")),
+        (vec![K, P], ("Token code: ", "123456")),
+        (vec![P, K], ("One-time password (OATH): ", "123456")),
+        (vec![Key, P, K], ("Verification code: ", "123456")),
+    ] {
+        let h = harness(&[("hostkey", json!({})), ("secret", json!({ "value": "123456" }))]);
+        let srv = SshServer { prompt: "sw1#".into(), steps: steps.clone(), question, ..Default::default() };
+        let answers = srv.answers.clone();
+        let addr = start_server(srv, vec![host_key()], 2 * 1024 * 1024).await;
+        let mut sess = ssh_session("s1", addr);
+        sess["keyPath"] = json!(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/host_ed25519"));
+        h.mgr.vault.set("s1", &secret("secret")).unwrap();
+        h.mgr.open("t1".into(), json!({ "session": sess, "cols": 80, "rows": 24 }));
+        until(&format!("the shell after {steps:?}"), 15000, || h.rec.text("t1").contains("sw1#") || h.rec.closed("t1").is_some()).await;
+        assert!(h.rec.text("t1").contains("sw1#"), "{steps:?}: {}", h.rec.text("t1"));
+        // The saved password goes only into an ordinary password question.
+        let asked = h.rec.prompts("secret");
+        if question.0 == "Password: " {
+            assert_eq!(*answers.lock().unwrap(), ["secret"]);
+            assert!(asked.is_empty(), "{asked:?}");
+        } else if steps.contains(&K) {
+            assert_eq!(*answers.lock().unwrap(), ["123456"], "{steps:?}");
+            assert_eq!(asked.len(), 1);
+            assert_eq!(asked[0]["title"], json!("Log in to 127.0.0.1"));
+            assert_eq!(asked[0]["label"], json!("Answer for admin@127.0.0.1"));
+            assert_eq!(asked[0]["server"], json!({ "about": "Corp\nSecond factor", "prompt": question.0.trim() }));
+        }
+        h.mgr.close("t1");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_second_host_key_is_no_alarm() {
+    let h = harness(&[("hostkey", json!({}))]);
+    let one = start_server(SshServer { prompt: "a#".into(), ..Default::default() }, vec![ecdsa_key()], 1 << 20).await;
+    h.mgr.vault.set("s1", &secret("secret")).unwrap();
+    h.mgr.open("t1".into(), json!({ "session": ssh_session("s1", one) }));
+    until("the shell", 10000, || h.rec.text("t1").contains("a#")).await;
+    let known = h.mgr.store.known_keys(&format!("[127.0.0.1]:{}", one.port()));
+    assert_eq!(known[0].alg.as_deref(), Some("ecdsa-sha2-nistp256"));
+    // The same server gets an Ed25519 key as well (a second server stands in for it).
+    let two = start_server(SshServer { prompt: "b#".into(), ..Default::default() }, vec![host_key(), ecdsa_key()], 1 << 20).await;
+    h.mgr.store.save_known_key(&format!("[127.0.0.1]:{}", two.port()), "ecdsa-sha2-nistp256", &known[0].fingerprint, true).unwrap();
+    h.mgr.open("t2".into(), json!({ "session": ssh_session("s1", two) }));
+    until("the shell", 10000, || h.rec.text("t2").contains("b#")).await;
+    assert_eq!(h.rec.prompts("hostkey").len(), 1, "only the first connection asks");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_jump_chain_and_missing_jump_host() {
+    let h = harness(&[("hostkey", json!({}))]);
+    let (outer, outer_live) = ssh_server("outer#", true).await;
+    let (inner, inner_live) = ssh_server("inner#", true).await;
+    let (target, _) = ssh_server("target#", false).await;
+    for id in ["o", "i", "t"] {
+        h.mgr.vault.set(id, &secret("secret")).unwrap();
+    }
+    let mut mid = ssh_session("i", inner);
+    mid["name"] = json!("inner");
+    mid["jump"] = json!({ "session": ssh_session("o", outer) });
+    let mut sess = ssh_session("t", target);
+    sess["jump"] = json!({ "session": mid });
+    h.mgr.open("t1".into(), json!({ "session": sess }));
+    until("the shell behind two jump hosts", 15000, || h.rec.text("t1").contains("target#")).await;
+    assert_eq!((outer_live.load(Ordering::SeqCst), inner_live.load(Ordering::SeqCst)), (1, 1));
+    assert!(notes(&h.rec.text("t1")).iter().any(|l| l.contains("via jump host sw1, then inner")), "{}", h.rec.text("t1"));
+    h.mgr.close("t1");
+    until("both jump hosts closed", 5000, || outer_live.load(Ordering::SeqCst) + inner_live.load(Ordering::SeqCst) == 0).await;
+    // The jump session was deleted: never straight to the target.
+    let mut lost = ssh_session("t", target);
+    lost["jump"] = json!({ "session": null });
+    h.mgr.open("t2".into(), json!({ "session": lost }));
+    until("the refusal", 5000, || h.rec.closed("t2").is_some()).await;
+    assert!(h.rec.closed("t2").unwrap().contains("no longer exists"), "{:?}", h.rec.closed("t2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_long_paste_into_a_small_window() {
+    let h = harness(&[("hostkey", json!({}))]);
+    let srv = SshServer { prompt: "sw1#".into(), ..Default::default() };
+    let received = srv.received.clone();
+    let addr = start_server(srv, vec![host_key()], 8 * 1024).await;
+    h.mgr.vault.set("s1", &secret("secret")).unwrap();
+    h.mgr.open("t1".into(), json!({ "session": ssh_session("s1", addr) }));
+    until("the shell", 10000, || h.rec.text("t1").contains("sw1#")).await;
+    h.mgr.write("t1", &"x".repeat(300_000));
+    until("the whole paste", 20000, || received.load(Ordering::SeqCst) == 300_000).await;
+    until("its echo", 20000, || h.rec.text("t1").matches('x').count() >= 300_000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_output_waits_for_the_terminal_and_close_is_immediate() {
+    let h = harness(&[("hostkey", json!({}))]);
+    let (addr, live) = ssh_server("sw1#", false).await;
+    h.mgr.vault.set("s1", &secret("secret")).unwrap();
+    h.mgr.open("t1".into(), json!({ "session": ssh_session("s1", addr) }));
+    until("the shell", 10000, || h.rec.text("t1").contains("sw1#")).await;
+    h.mgr.write("t1", "flood\r");
+    let last_total = || h.rec.events.lock().unwrap().iter().rev().find_map(|e| match e { Event::Data { total, .. } if *total > 0 => Some(*total), _ => None }).unwrap_or(0);
+    until("a full queue", 10000, || last_total() > 512 * 1024).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopped = last_total();
+    assert!(stopped < 1024 * 1024, "{stopped} bytes without an acknowledgement");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(last_total(), stopped, "nothing more is read");
+    // The terminal has drawn it: more comes.
+    h.mgr.drawn("t1", stopped);
+    until("more output", 5000, || last_total() > stopped).await;
+    let t0 = Instant::now();
+    h.mgr.close("t1");
+    until("the end", 2000, || h.rec.closed("t1").is_some()).await;
+    until("the server side", 5000, || live.load(Ordering::SeqCst) == 0).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_paused_forward_does_not_stop_the_shell() {
+    let h = harness(&[("hostkey", json!({}))]);
+    // A service that sends without an end.
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest = source.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = source.accept().await {
+            tokio::spawn(async move { while s.write_all(&[b'z'; 32 * 1024]).await.is_ok() {} });
+        }
+    });
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (addr, _) = ssh_server("sw1#", true).await;
+    h.mgr.vault.set("s1", &secret("secret")).unwrap();
+    let mut sess = ssh_session("s1", addr);
+    sess["forwards"] = json!([{ "type": "L", "listenPort": local, "destHost": "127.0.0.1", "destPort": dest }]);
+    h.mgr.open("t1".into(), json!({ "session": sess }));
+    until("the forward", 10000, || h.rec.text("t1").contains("listening")).await;
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    let mut buf = vec![0u8; 1024];
+    client.read_exact(&mut buf).await.unwrap();
+    // The program stops reading here, and the shell still answers at once.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    h.mgr.write("t1", "still-here");
+    until("the echo", 9000, || h.rec.text("t1").contains("still-here")).await;
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn questions_close_with_the_tab() {
+    // Nobody answers: the tab is closed while the host key question is open.
+    let h = harness(&[]);
+    h.rec.answers.lock().unwrap().insert("hostkey".into(), json!("wait"));
+    let (addr, live) = ssh_server("sw1#", false).await;
+    h.mgr.open("t1".into(), json!({ "session": ssh_session("s1", addr) }));
+    until("the question", 10000, || !h.rec.prompts("hostkey").is_empty()).await;
+    h.mgr.close("t1");
+    until("the withdrawn question", 3000, || h.rec.events.lock().unwrap().iter().any(|e| matches!(e, Event::PromptCancel { .. }))).await;
+    until("the connection is gone", 3000, || live.load(Ordering::SeqCst) == 0).await;
+    assert!(h.mgr.store.known_keys(&format!("[127.0.0.1]:{}", addr.port())).is_empty());
 }

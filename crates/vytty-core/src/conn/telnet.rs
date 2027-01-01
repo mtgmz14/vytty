@@ -3,6 +3,7 @@
 use super::{describe, diag, host_port, io_explain, tcp_connect, Cmd, Conn, Manager, Out};
 use crate::util::{num, s};
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +20,8 @@ const ECHO: u8 = 1;
 const SGA: u8 = 3;
 const TTYPE: u8 = 24;
 const NAWS: u8 = 31;
+/// Longer subnegotiations are cut (we only answer the terminal type).
+const SB_MAX: usize = 256;
 
 /// The protocol state between reads.
 #[derive(Default)]
@@ -82,7 +85,7 @@ impl Negotiator {
                 3 => {
                     if b == IAC {
                         self.state = 4
-                    } else {
+                    } else if self.sb.len() < SB_MAX {
                         self.sb.push(b)
                     }
                 }
@@ -95,7 +98,9 @@ impl Negotiator {
                         }
                         self.state = 0;
                     } else {
-                        self.sb.push(b);
+                        if self.sb.len() < SB_MAX {
+                            self.sb.push(b);
+                        }
                         self.state = 3;
                     }
                 }
@@ -106,7 +111,11 @@ impl Negotiator {
 }
 
 pub fn naws_bytes((cols, rows): (u16, u16)) -> Vec<u8> {
-    vec![IAC, SB, NAWS, (cols >> 8) as u8, (cols & 255) as u8, (rows >> 8) as u8, (rows & 255) as u8, IAC, SE]
+    let mut v = vec![IAC, SB, NAWS];
+    // A size byte of 255 is doubled like any other IAC in the data.
+    v.extend(escape_iac(&[cols.to_be_bytes(), rows.to_be_bytes()].concat()));
+    v.extend([IAC, SE]);
+    v
 }
 
 pub fn escape_iac(data: &[u8]) -> Vec<u8> {
@@ -132,39 +141,60 @@ pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver
     let t = num(Some(&mgr.setting(&["ssh", "readyTimeout"])));
     let timeout = Duration::from_millis(if t > 0.0 { t as u64 } else { 20000 });
     conn.ev.info(format!("Connecting to {}", host_port(&host, port)));
-    let mut sock = tcp_connect(&conn.ev, &host, port, timeout).await?;
+    let sock = tcp_connect(&conn.ev, &host, port, timeout).await?;
     let _ = sock.set_nodelay(true);
+    let (mut from, mut to) = sock.into_split();
     let _ = conn.out.send(Out::Status("connected", describe(&conn.session)));
     let _ = conn.out.send(Out::Connected { auto_login: true });
+    // Writing has a task of its own: a device that does not read a long paste
+    // until its output is taken must not stop the reading.
+    let naws = Arc::new(AtomicBool::new(false));
+    let naws_on = naws.clone();
+    let (replies, mut reply_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let writer = tokio::spawn(async move {
+        loop {
+            let bytes = tokio::select! {
+                biased;
+                r = reply_rx.recv() => match r {
+                    Some(b) => b,
+                    None => return,
+                },
+                c = cmds.recv() => match c {
+                    Some(Cmd::Write(b)) => escape_iac(&b),
+                    Some(Cmd::Resize(c, r)) if naws_on.load(Ordering::SeqCst) => naws_bytes((c, r)),
+                    Some(Cmd::Resize(..)) => continue,
+                    None => return,
+                },
+            };
+            // The reader reports a lost connection.
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    });
+    conn.add_task(writer.abort_handle());
     let mut neg = Negotiator::default();
     let mut buf = vec![0u8; 32 * 1024];
     loop {
-        tokio::select! {
-            r = sock.read(&mut buf) => {
-                let n = match r {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let _ = conn.out.send(Out::End(format!("Connection lost: {}", io_explain(&e).0)));
-                        return Ok(());
-                    }
-                };
-                if n == 0 {
-                    let _ = conn.out.send(Out::End("Connection closed by remote host".into()));
-                    return Ok(());
-                }
-                let (data, reply) = neg.feed(&buf[..n], conn.size());
-                if !reply.is_empty() {
-                    sock.write_all(&reply).await?;
-                }
-                if !data.is_empty() {
-                    let _ = conn.out.send(Out::Data(data));
-                }
+        conn.flow.ready().await;
+        let n = match from.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = conn.out.send(Out::End(format!("Connection lost: {}", io_explain(&e).0)));
+                return Ok(());
             }
-            c = cmds.recv() => match c {
-                Some(Cmd::Write(b)) => sock.write_all(&escape_iac(&b)).await?,
-                Some(Cmd::Resize(c, r)) => if neg.naws { sock.write_all(&naws_bytes((c, r))).await? },
-                None => return Ok(()),
-            },
+        };
+        if n == 0 {
+            let _ = conn.out.send(Out::End("Connection closed by remote host".into()));
+            return Ok(());
+        }
+        let (data, reply) = neg.feed(&buf[..n], conn.size());
+        naws.store(neg.naws, Ordering::SeqCst);
+        if !reply.is_empty() {
+            let _ = replies.send(reply).await;
+        }
+        if !data.is_empty() {
+            conn.output(data);
         }
     }
 }
@@ -189,5 +219,11 @@ mod tests {
         assert!(r1.is_empty());
         assert!(r2.windows(14).any(|w| w == b"XTERM-256COLOR"));
         assert_eq!(escape_iac(&[1, IAC, 2]), vec![1, IAC, IAC, 2]);
+        assert_eq!(naws_bytes((255, 24)), vec![IAC, SB, NAWS, 0, IAC, IAC, 0, 24, IAC, SE]);
+        // An endless subnegotiation does not fill the memory.
+        n.feed(&[IAC, SB], (80, 24));
+        n.feed(&vec![b'x'; 100_000], (80, 24));
+        assert_eq!(n.sb.len(), SB_MAX);
+        assert_eq!(n.feed(&[IAC, SE, b'k'], (80, 24)).0, b"k");
     }
 }

@@ -29,7 +29,8 @@ const KEEPALIVE_MAX: usize = 5;
 #[derive(Clone)]
 pub struct Client {
     pub handle: Arc<Handle<Handler>>,
-    pub jump: Option<Arc<Handle<Handler>>>,
+    /// The jump hosts on the way, the nearest one first.
+    pub jumps: Vec<Arc<Handle<Handler>>>,
 }
 
 /// Why the connection ended, set by the first handler that sees it end (the
@@ -40,19 +41,31 @@ pub type EndSlot = Arc<Mutex<Option<String>>>;
 /// (a timer that kept running during a host key or password dialog would
 /// abort the connection while the user is typing).
 pub struct Pause {
+    /// The connection that asks.
+    owner: String,
     count: AtomicUsize,
     last: Mutex<Instant>,
 }
 
 impl Pause {
-    fn new() -> Arc<Self> {
-        Arc::new(Pause { count: AtomicUsize::new(0), last: Mutex::new(Instant::now()) })
+    fn new(owner: &str) -> Arc<Self> {
+        Arc::new(Pause { owner: owner.to_string(), count: AtomicUsize::new(0), last: Mutex::new(Instant::now()) })
     }
-    async fn ask(&self, mgr: &Manager, kind: &str, payload: Value) -> Option<Value> {
+    async fn ask(&self, mgr: &Manager, kind: &str, mut payload: Value) -> Option<Value> {
+        let conn = mgr.get(&self.owner);
+        if let Some(c) = &conn {
+            c.unanswered.store(true, Ordering::SeqCst);
+            if c.headless {
+                payload["for"] = json!(format!("Folder sync with {}", [s(c.session.get("name")), s(c.session.get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_default()));
+            }
+        }
         self.count.fetch_add(1, Ordering::SeqCst);
-        let r = mgr.ui.ask(kind, payload).await;
+        let r = mgr.ui.ask(&self.owner, kind, payload).await;
         *self.last.lock().unwrap() = Instant::now();
         self.count.fetch_sub(1, Ordering::SeqCst);
+        if let (Some(c), true) = (&conn, r.is_some()) {
+            c.unanswered.store(false, Ordering::SeqCst);
+        }
         r
     }
     async fn watchdog(&self, timeout: Duration) {
@@ -188,8 +201,15 @@ pub struct Handler {
     keepalive: Option<Duration>,
 }
 
+/// Host names do not distinguish upper and lower case.
 pub fn host_id(host: &str, port: u16) -> String {
-    format!("[{host}]:{port}")
+    format!("[{}]:{port}", host.trim_start_matches('[').trim_end_matches(']').to_lowercase())
+}
+
+/// Text from the server for a dialog: no control characters, not endless.
+fn server_text(text: &str, max: usize) -> String {
+    let clean: String = text.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    cut(clean.trim(), max)
 }
 
 impl russh::client::Handler for Handler {
@@ -201,25 +221,31 @@ impl russh::client::Handler for Handler {
             russh::keys::PublicKeyOrCertificate::Certificate(c) => (c.public_key().clone(), " (certificate)"),
         };
         let fingerprint = data.fingerprint(HashAlg::Sha256).to_string();
-        let shown = format!("{} {fingerprint}{cert}", data.algorithm());
+        let alg = data.algorithm().to_string();
+        let shown = format!("{alg} {fingerprint}{cert}");
         let server = self.hs.lock().unwrap().server_id.clone().unwrap_or_else(|| "(no identification)".into());
         let id = host_id(&self.host, self.port);
-        let previous = self.mgr.store.known_host(&id);
-        match previous.as_deref() {
-            Some(p) if p == fingerprint => {
-                self.ev.info(format!("Server {server}, host key {shown} (known)"));
-                return Ok(true);
+        let known = self.mgr.store.known_keys(&id);
+        if let Some(k) = known.iter().find(|k| k.fingerprint == fingerprint) {
+            self.ev.info(format!("Server {server}, host key {shown} (known)"));
+            if k.alg.is_none() {
+                // Saved by an older version, without the type of the key.
+                let _ = self.mgr.store.save_known_key(&id, &alg, &fingerprint, false);
             }
+            return Ok(true);
+        }
+        let previous = (!known.is_empty()).then(|| known.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(", "));
+        match previous.as_deref() {
             Some(p) => {
                 self.ev.error(format!("Server {server}: THE HOST KEY HAS CHANGED - it is now {shown}, the saved one is {p}"));
                 self.ev.info("Hint: unless the server was reinstalled or its keys were replaced, someone may be intercepting the connection - check with its administrator before you accept");
             }
             None => self.ev.info(format!("Server {server}, new host key {shown} - asking whether to trust it")),
         }
-        let payload = json!({ "host": self.host, "port": self.port, "fingerprint": fingerprint, "previous": previous });
+        let payload = json!({ "host": self.host, "port": self.port, "type": alg, "fingerprint": fingerprint, "previous": previous });
         let accepted = self.pause.ask(&self.mgr, "hostkey", payload).await.is_some();
         if accepted {
-            self.mgr.store.save_known_host(&id, &fingerprint)?;
+            self.mgr.store.save_known_key(&id, &alg, &fingerprint, true)?;
             self.ev.info("Host key trusted and saved");
         } else {
             self.ev.warn("Host key not trusted - connection cancelled");
@@ -304,7 +330,14 @@ fn lower_first(text: &str) -> String {
     }
 }
 
-fn preferred(legacy: bool) -> Preferred {
+fn upper_first(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// `known`: the types of the saved keys of this host. They are asked for
+/// first, so a server that gets a second key does not look like a new one.
+fn preferred(legacy: bool, known: &[String]) -> Preferred {
     let mut p = Preferred::DEFAULT.clone();
     let ext: Vec<kex::Name> = p.kex.iter().filter(|k| k.as_ref().starts_with("ext-info") || k.as_ref().starts_with("kex-strict")).cloned().collect();
     let mut kexes: Vec<kex::Name> = p.kex.iter().filter(|k| !ext.contains(k)).cloned().collect();
@@ -330,11 +363,14 @@ fn preferred(legacy: bool) -> Preferred {
     macs.extend([mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]);
     p.mac = Cow::Owned(macs);
 
+    let mut keys = p.key.to_vec();
     if legacy {
-        let mut keys = p.key.to_vec();
         keys.push(russh::keys::Algorithm::Dsa);
-        p.key = Cow::Owned(keys);
     }
+    // All RSA signature types use the same key.
+    let is_known = |a: &russh::keys::Algorithm| known.iter().any(|k| *k == a.to_string() || (matches!(a, russh::keys::Algorithm::Rsa { .. }) && k.contains("rsa")));
+    keys.sort_by_key(|a| !is_known(a));
+    p.key = Cow::Owned(keys);
     p
 }
 
@@ -346,6 +382,7 @@ fn legacy_of(mgr: &Manager, session: &Value) -> bool {
 }
 
 fn config(mgr: &Manager, session: &Value) -> russh::client::Config {
+    let known: Vec<String> = mgr.store.known_keys(&host_id(&s(session.get("host")), port_of(session))).into_iter().filter_map(|k| k.alg).collect();
     let keepalive = match session.get("keepalive") {
         Some(v @ Value::Number(_)) => num(Some(v)),
         _ => num(Some(&mgr.setting(&["ssh", "keepaliveInterval"]))),
@@ -355,10 +392,12 @@ fn config(mgr: &Manager, session: &Value) -> russh::client::Config {
         keepalive_interval: if keepalive > 0.0 { Some(Duration::from_secs_f64(keepalive)) } else { None },
         keepalive_max: KEEPALIVE_MAX,
         inactivity_timeout: None,
+        // Output waiting for a terminal that is still drawing: Ctrl+C should not take seconds to show.
+        channel_buffer_size: 32,
         // Without this each keystroke waits for the ACK of the previous one
         // (network gear delays ACKs ~200 ms), so typing lags.
         nodelay: true,
-        preferred: preferred(legacy_of(mgr, session)),
+        preferred: preferred(legacy_of(mgr, session), &known),
         ..Default::default()
     }
 }
@@ -391,12 +430,12 @@ fn looks_public(text: &str) -> bool {
 /// The private key of a session, asking for its passphrase when needed. A
 /// key that cannot be used is noted (in `tried` too) and the login goes on
 /// with the other methods.
-async fn load_private_key(mgr: &Arc<Manager>, ev: &Events, session: &Value, secret: &Obj, tried: &mut Vec<String>) -> Result<Option<LoadedKey>> {
+async fn load_private_key(mgr: &Arc<Manager>, pause: &Pause, ev: &Events, session: &Value, secret: &Obj, tried: &mut Vec<String>) -> Result<Option<LoadedKey>> {
     let path = s(session.get("keyPath"));
     // A key kept in the vault (imported from Tabby's vault).
     let in_vault = s(secret.get("privateKey"));
     if path.is_empty() && !in_vault.is_empty() {
-        return decode_key(mgr, ev, session, secret, &in_vault, "the key in the vault", tried).await;
+        return decode_key(mgr, pause, ev, session, secret, &in_vault, "the key in the vault", tried).await;
     }
     if path.is_empty() {
         return Ok(None);
@@ -416,10 +455,11 @@ async fn load_private_key(mgr: &Arc<Manager>, ev: &Events, session: &Value, secr
             return Ok(None);
         }
     };
-    decode_key(mgr, ev, session, secret, &text, &path, tried).await
+    decode_key(mgr, pause, ev, session, secret, &text, &path, tried).await
 }
 
-async fn decode_key(mgr: &Arc<Manager>, ev: &Events, session: &Value, secret: &Obj, text: &str, place: &str, tried: &mut Vec<String>) -> Result<Option<LoadedKey>> {
+#[allow(clippy::too_many_arguments)]
+async fn decode_key(mgr: &Arc<Manager>, pause: &Pause, ev: &Events, session: &Value, secret: &Obj, text: &str, place: &str, tried: &mut Vec<String>) -> Result<Option<LoadedKey>> {
     let stored = s(secret.get("passphrase"));
     let e = match russh::keys::decode_secret_key(text, if stored.is_empty() { None } else { Some(stored.as_str()) }) {
         Ok(k) => return Ok(Some(LoadedKey { desc: key_desc(place, &k), key: k })),
@@ -438,9 +478,8 @@ async fn decode_key(mgr: &Arc<Manager>, ev: &Events, session: &Value, secret: &O
     let id = s(session.get("id"));
     for attempt in 0..3 {
         let label = if attempt == 0 && stored.is_empty() { format!("Passphrase for {place}") } else { format!("Wrong passphrase. Passphrase for {place}") };
-        let ans = mgr
-            .ui
-            .ask("secret", json!({ "title": "Key passphrase", "label": label, "allowSave": !id.is_empty() }))
+        let ans = pause
+            .ask(mgr, "secret", json!({ "title": "Key passphrase", "label": label, "allowSave": !id.is_empty() }))
             .await
             .ok_or_else(|| diag(format!("Cancelled: no passphrase for the private key {place}"), None))?;
         let pass = s(ans.get("value"));
@@ -590,8 +629,9 @@ fn key_name(k: &russh::keys::PublicKey, comment: &str) -> String {
     if comment.is_empty() { format!("{} {fp}", k.algorithm()) } else { format!("{} {fp} ({comment})", k.algorithm()) }
 }
 
-/// Tries the keys of every SSH agent; the key that logged in, or None.
-async fn agent_auth(h: &mut Handle<Handler>, user: &str, methods: &mut Vec<MethodKind>, notes: &mut Vec<String>) -> Result<Option<String>> {
+/// Tries the keys of every SSH agent: the key that was accepted (with the
+/// methods the server still wants after it), or None.
+async fn agent_auth(h: &mut Handle<Handler>, user: &str, methods: &mut Vec<MethodKind>, notes: &mut Vec<String>) -> Result<Option<(String, Option<russh::MethodSet>)>> {
     let (found, mut problems) = find_agents().await;
     notes.append(&mut problems);
     if found.is_empty() {
@@ -602,7 +642,8 @@ async fn agent_auth(h: &mut Handle<Handler>, user: &str, methods: &mut Vec<Metho
             let name = key_name(&pk, &comment);
             let hash = rsa_hash(h, pk.algorithm().is_rsa()).await;
             match h.authenticate_publickey_with(user, pk, hash, &mut a.agent).await {
-                Ok(AuthResult::Success) => return Ok(Some(format!("the agent key {name} from {}", a.label))),
+                Ok(AuthResult::Success) => return Ok(Some((format!("the agent key {name} from {}", a.label), None))),
+                Ok(AuthResult::Failure { remaining_methods, partial_success: true }) => return Ok(Some((format!("the agent key {name} from {}", a.label), Some(remaining_methods)))),
                 Ok(AuthResult::Failure { remaining_methods, .. }) => {
                     notes.push(format!("{}: key {name} was not accepted by the server", a.label));
                     *methods = remaining_methods.to_vec();
@@ -637,13 +678,10 @@ async fn rsa_hash(h: &Handle<Handler>, is_rsa: bool) -> Option<HashAlg> {
     }
 }
 
-async fn ask_password(cx: &AuthCtx<'_>, sid: &str, label: String) -> Option<String> {
-    let ans = cx.pause.ask(cx.mgr, "secret", json!({ "title": "Password", "label": label, "allowSave": !sid.is_empty() })).await?;
-    let value = s(ans.get("value"));
-    if truthy(ans.get("save")) && !sid.is_empty() {
-        cx.mgr.save_secret(sid, [("password".to_string(), json!(value))].into_iter().collect());
-    }
-    Some(value)
+/// The password, and whether to save it.
+async fn ask_password(cx: &AuthCtx<'_>, sid: &str, label: String) -> Option<(String, bool)> {
+    let ans = cx.pause.ask(cx.mgr, "secret", json!({ "title": format!("Log in to {}", cx.host), "label": label, "allowSave": !sid.is_empty() })).await?;
+    Some((s(ans.get("value")), truthy(ans.get("save")) && !sid.is_empty()))
 }
 
 struct AuthCtx<'a> {
@@ -681,133 +719,216 @@ pub fn auth_failed(user: &str, host: &str, offered: &[MethodKind], tried: &[Stri
     Diag { text, detail: Some(detail), hint: Some(hint.into()) }
 }
 
-async fn authenticate(h: &mut Handle<Handler>, cx: AuthCtx<'_>, secret: &Obj, key: Option<LoadedKey>, mut tried: Vec<String>) -> Result<()> {
+/// How one round over the methods ended.
+enum Round {
+    Done,
+    /// A method was accepted, the server wants another one as well.
+    More,
+    Failed,
+}
+
+/// The state of a login that may take several steps.
+struct Login<'a> {
+    cx: AuthCtx<'a>,
+    /// What the server accepts now.
+    methods: Vec<MethodKind>,
+    key: Option<(Arc<PrivateKey>, String)>,
+    password: String,
+    /// The user typed the password (the saved one is wrong or missing).
+    asked: bool,
+    /// The saved password answered a keyboard-interactive question.
+    answered: bool,
+    tried: Vec<String>,
+}
+
+/// An ordinary question for the password of the account. One-time codes and
+/// password changes also have "password" in their text.
+fn is_password_prompt(prompt: &str) -> bool {
+    static PW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)password\b").unwrap());
+    static OTHER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\b(one[- ]?time|otp|totp|oath|token|code|pin|2fa|mfa|factor|duo|new|re-?type|re-?enter|repeat|again|confirm|verify|current|old|change|expired)\b").unwrap());
+    PW.is_match(prompt) && !OTHER.is_match(prompt)
+}
+
+async fn authenticate(h: &mut Handle<Handler>, cx: AuthCtx<'_>, secret: &Obj, key: Option<LoadedKey>, tried: Vec<String>) -> Result<()> {
     let user = cx.username;
     let ev = cx.ev;
-    let sid = s(cx.session.get("id"));
     // What does the server accept?
     let offered: Vec<MethodKind> = match h.authenticate_none(user).await? {
         AuthResult::Success => return authenticated(ev, user, "no credentials (the server asked for none)"),
         AuthResult::Failure { remaining_methods, .. } => remaining_methods.to_vec(),
     };
     ev.info(format!("Server offers authentication: {}", method_names(&offered)));
-    let mut methods = offered.clone();
-    if let Some(LoadedKey { key, desc }) = key {
-        if allows(&methods, MethodKind::PublicKey) {
-            let hash = rsa_hash(h, key.algorithm().is_rsa()).await;
-            match h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await? {
-                AuthResult::Success => return authenticated(ev, user, &format!("public key {desc}")),
-                AuthResult::Failure { remaining_methods, partial_success } => {
-                    methods = remaining_methods.to_vec();
-                    if partial_success {
-                        ev.info(format!("Public key {desc} accepted, the server also wants: {}", method_names(&methods)));
-                    } else {
+    let mut login = Login {
+        cx,
+        methods: offered.clone(),
+        key: key.map(|k| (Arc::new(k.key), k.desc)),
+        password: s(secret.get("password")),
+        asked: false,
+        answered: false,
+        tried,
+    };
+    // Servers may want several methods in turn, in any order.
+    for step in 0..6 {
+        match login.round(h, step == 0).await? {
+            Round::Done => return Ok(()),
+            Round::More => {}
+            Round::Failed => break,
+        }
+    }
+    let d = auth_failed(user, login.cx.host, &offered, &login.tried);
+    Err(anyhow::Error::new(d))
+}
+
+impl Login<'_> {
+    fn accepted(&mut self, what: &str, remaining: russh::MethodSet) -> Round {
+        self.methods = remaining.to_vec();
+        self.cx.ev.info(format!("{what} accepted, the server also wants: {}", method_names(&self.methods)));
+        Round::More
+    }
+
+    /// Tries what we have until the server accepts something. `first`: say
+    /// also what could not be tried.
+    async fn round(&mut self, h: &mut Handle<Handler>, first: bool) -> Result<Round> {
+        let user = self.cx.username;
+        let ev = self.cx.ev;
+        if allows(&self.methods, MethodKind::PublicKey) {
+            // Each key once: accepted or refused, a second try changes nothing.
+            if let Some((key, desc)) = self.key.take() {
+                let hash = rsa_hash(h, key.algorithm().is_rsa()).await;
+                match h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash)).await? {
+                    AuthResult::Success => return authenticated(ev, user, &format!("public key {desc}")).map(|_| Round::Done),
+                    AuthResult::Failure { remaining_methods, partial_success: true } => return Ok(self.accepted(&format!("Public key {desc}"), remaining_methods)),
+                    AuthResult::Failure { remaining_methods, .. } => {
+                        self.methods = remaining_methods.to_vec();
                         ev.warn(format!("Public key {desc} not accepted by the server"));
-                        tried.push(format!("public key {desc} - not accepted"));
+                        self.tried.push(format!("public key {desc} - not accepted"));
                     }
                 }
             }
-        } else {
-            tried.push(format!("public key {desc} - not tried, the server does not offer publickey"));
+        } else if let (true, Some((_, desc))) = (first, &self.key) {
+            self.tried.push(format!("public key {desc} - not tried, the server does not offer publickey"));
         }
-    }
-    if truthy(cx.session.get("useAgent")) {
-        if allows(&methods, MethodKind::PublicKey) {
-            let mut notes = vec![];
-            if let Some(how) = agent_auth(h, user, &mut methods, &mut notes).await? {
-                return authenticated(ev, user, &how);
+        if truthy(self.cx.session.get("useAgent")) {
+            if allows(&self.methods, MethodKind::PublicKey) {
+                let mut notes = vec![];
+                match agent_auth(h, user, &mut self.methods, &mut notes).await? {
+                    Some((how, None)) => return authenticated(ev, user, &how).map(|_| Round::Done),
+                    Some((how, Some(remaining))) => return Ok(self.accepted(&upper_first(&how), remaining)),
+                    None => {}
+                }
+                // Say why the agent did not log in (in the terminal and the session log).
+                if notes.is_empty() {
+                    notes.push("no SSH agent found".into());
+                }
+                for n in notes {
+                    ev.warn(format!("SSH agent - {n}"));
+                    self.tried.push(format!("SSH agent - {n}"));
+                }
+            } else if first {
+                self.tried.push("SSH agent - not tried, the server does not offer publickey".into());
             }
-            // Say why the agent did not log in (in the terminal and the session log).
-            if notes.is_empty() {
-                notes.push("no SSH agent found".into());
-            }
-            for n in notes {
-                ev.warn(format!("SSH agent - {n}"));
-                tried.push(format!("SSH agent - {n}"));
-            }
-        } else {
-            tried.push("SSH agent - not tried, the server does not offer publickey".into());
         }
+        if allows(&self.methods, MethodKind::Password) {
+            match self.password(h).await? {
+                Round::Failed => {}
+                done => return Ok(done),
+            }
+        } else if first && !self.password.is_empty() {
+            self.tried.push("the saved password - not tried, the server does not offer password".into());
+        }
+        if allows(&self.methods, MethodKind::KeyboardInteractive) {
+            return self.keyboard_interactive(h).await;
+        }
+        Ok(Round::Failed)
     }
-    let mut password = s(secret.get("password"));
-    let saved = !password.is_empty();
-    let mut asked = false;
-    if allows(&methods, MethodKind::Password) {
+
+    async fn password(&mut self, h: &mut Handle<Handler>) -> Result<Round> {
+        let user = self.cx.username;
+        let ev = self.cx.ev;
+        let sid = s(self.cx.session.get("id"));
+        let mut save = false;
         for attempt in 0..3 {
-            if password.is_empty() || attempt > 0 {
-                let label = if attempt == 0 { format!("Password for {user}@{}", cx.host) } else { format!("Wrong password. Password for {user}@{}", cx.host) };
-                match ask_password(&cx, &sid, label).await {
-                    Some(p) => {
-                        password = p;
-                        asked = true;
-                    }
-                    None => return Err(diag("Authentication cancelled", None)),
-                }
+            if self.password.is_empty() || attempt > 0 {
+                let label = if attempt == 0 { format!("Password for {user}@{}", self.cx.host) } else { format!("Wrong password. Password for {user}@{}", self.cx.host) };
+                (self.password, save) = ask_password(&self.cx, &sid, label).await.ok_or_else(|| diag("Authentication cancelled", None))?;
+                self.asked = true;
             }
-            let which = if asked { "password" } else { "the saved password" };
-            match h.authenticate_password(user, &password).await? {
-                AuthResult::Success => return authenticated(ev, user, which),
-                AuthResult::Failure { remaining_methods, partial_success } => {
-                    methods = remaining_methods.to_vec();
-                    if partial_success {
-                        ev.info(format!("Password accepted, the server also wants: {}", method_names(&methods)));
-                        break;
-                    }
-                    ev.warn(if asked { format!("Password for {user} not accepted") } else { format!("The saved password for {user} was not accepted") });
-                    tried.push(format!("{which} - not accepted"));
-                    if !allows(&methods, MethodKind::Password) {
+            let which = if self.asked { "password" } else { "the saved password" };
+            let res = h.authenticate_password(user, &self.password).await?;
+            // Saved once the server has taken it, not before: a wrong one would
+            // be tried first from then on.
+            if save && matches!(res, AuthResult::Success | AuthResult::Failure { partial_success: true, .. }) {
+                self.cx.mgr.save_secret(&sid, [("password".to_string(), json!(self.password))].into_iter().collect());
+            }
+            match res {
+                AuthResult::Success => return authenticated(ev, user, which).map(|_| Round::Done),
+                AuthResult::Failure { remaining_methods, partial_success: true } => return Ok(self.accepted("Password", remaining_methods)),
+                AuthResult::Failure { remaining_methods, .. } => {
+                    self.methods = remaining_methods.to_vec();
+                    ev.warn(if self.asked { format!("Password for {user} not accepted") } else { format!("The saved password for {user} was not accepted") });
+                    self.tried.push(format!("{which} - not accepted"));
+                    if !allows(&self.methods, MethodKind::Password) {
                         break;
                     }
                 }
             }
         }
-    } else if saved {
-        tried.push("the saved password - not tried, the server does not offer password".into());
+        Ok(Round::Failed)
     }
-    if allows(&methods, MethodKind::KeyboardInteractive) {
-        static PW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)password").unwrap());
-        for round in 0..3 {
+
+    async fn keyboard_interactive(&mut self, h: &mut Handle<Handler>) -> Result<Round> {
+        let user = self.cx.username;
+        let ev = self.cx.ev;
+        for _ in 0..3 {
             let mut used_saved = false;
             let mut resp = h.authenticate_keyboard_interactive_start(user, None).await?;
             loop {
                 match resp {
-                    KeyboardInteractiveAuthResponse::Success => return authenticated(ev, user, "keyboard-interactive"),
-                    KeyboardInteractiveAuthResponse::Failure { .. } => {
+                    KeyboardInteractiveAuthResponse::Success => return authenticated(ev, user, "keyboard-interactive").map(|_| Round::Done),
+                    KeyboardInteractiveAuthResponse::Failure { remaining_methods, partial_success: true } => return Ok(self.accepted("Keyboard-interactive login", remaining_methods)),
+                    KeyboardInteractiveAuthResponse::Failure { remaining_methods, .. } => {
+                        self.methods = remaining_methods.to_vec();
                         ev.warn("Keyboard-interactive login not accepted");
-                        tried.push(format!("keyboard-interactive{} - not accepted", if used_saved { " (the saved password)" } else { "" }));
+                        self.tried.push(format!("keyboard-interactive{} - not accepted", if used_saved { " (the saved password)" } else { "" }));
                         break;
                     }
                     KeyboardInteractiveAuthResponse::InfoRequest { name, instructions, prompts } => {
                         if !prompts.is_empty() {
-                            let asks: Vec<String> = prompts.iter().map(|p| format!("\"{}\"", one_line(&p.prompt))).collect();
+                            let asks: Vec<String> = prompts.iter().map(|p| format!("\"{}\"", cut(&one_line(&p.prompt), 200))).collect();
                             ev.quiet(Level::Info, format!("Keyboard-interactive: the server asks for {}", asks.join(", ")));
                         }
+                        // The saved password answers one plain "Password:", once.
+                        let plain = matches!(&prompts[..], [p] if !p.echo && is_password_prompt(&p.prompt));
                         let mut answers = vec![];
-                        for p in prompts {
-                            if PW.is_match(&p.prompt) && !password.is_empty() && !asked && round == 0 {
-                                answers.push(password.clone());
-                                used_saved = true;
-                                continue;
-                            }
-                            let label = if instructions.is_empty() { p.prompt.clone() } else { format!("{instructions}\n{}", p.prompt) };
-                            let title = if name.is_empty() { "Authentication".to_string() } else { name.clone() };
-                            let ans = cx.pause.ask(cx.mgr, "secret", json!({ "title": title, "label": label, "plain": p.echo })).await;
-                            match ans {
-                                Some(a) => answers.push(s(a.get("value"))),
-                                None => return Err(diag("Authentication cancelled", None)),
-                            }
-                            if PW.is_match(&p.prompt) {
-                                asked = true;
+                        if plain && !self.password.is_empty() && !self.asked && !self.answered {
+                            self.answered = true;
+                            used_saved = true;
+                            answers.push(self.password.clone());
+                        } else {
+                            // The texts come from the server: the window shows them as such.
+                            let about = [server_text(&name, 200), server_text(&instructions, 2000)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+                            for p in prompts {
+                                let payload = json!({
+                                    "title": format!("Log in to {}", self.cx.host),
+                                    "label": format!("Answer for {user}@{}", self.cx.host),
+                                    "server": { "about": about, "prompt": server_text(&p.prompt, 500) },
+                                    "plain": p.echo,
+                                });
+                                let a = self.cx.pause.ask(self.cx.mgr, "secret", payload).await.ok_or_else(|| diag("Authentication cancelled", None))?;
+                                answers.push(s(a.get("value")));
                             }
                         }
                         resp = h.authenticate_keyboard_interactive_respond(answers).await?;
                     }
                 }
             }
+            if !allows(&self.methods, MethodKind::KeyboardInteractive) {
+                break;
+            }
         }
+        Ok(Round::Failed)
     }
-    let d = auth_failed(user, cx.host, &offered, &tried);
-    Err(anyhow::Error::new(d))
 }
 
 /// "no common cipher" and the like.
@@ -893,16 +1014,17 @@ async fn connect_client(
         return Err(diag("No host name or address in the session", None));
     }
     let port = port_of(session);
+    let pause = Pause::new(&conn.id);
     let mut username = s(session.get("username"));
     if username.is_empty() {
-        let ans = mgr.ui.ask("secret", json!({ "title": "Login", "label": format!("Username for {host}"), "plain": true })).await.ok_or_else(|| diag("Cancelled: no username", None))?;
+        let ans = pause.ask(mgr, "secret", json!({ "title": format!("Log in to {host}"), "label": format!("Username for {host}"), "plain": true })).await.ok_or_else(|| diag("Cancelled: no username", None))?;
         username = s(ans.get("value"));
     }
     if tunnel.is_none() {
         ev.info(format!("Connecting to {} as {username}", host_port(&host, port)));
     }
     let mut tried = vec![];
-    let key = load_private_key(mgr, ev, session, secret, &mut tried).await?;
+    let key = load_private_key(mgr, &pause, ev, session, secret, &mut tried).await?;
     let cfg = Arc::new(config(mgr, session));
     let legacy = legacy_of(mgr, session);
     let timeout = num(Some(&mgr.setting(&["ssh", "readyTimeout"])));
@@ -916,7 +1038,6 @@ async fn connect_client(
         }
     };
     let hs = Arc::new(Mutex::new(Handshake::default()));
-    let pause = Pause::new();
     let handler = Handler { mgr: mgr.clone(), host: host.clone(), port, pause: pause.clone(), banner: Some(conn.out.clone()), ev: ev.clone(), hs: hs.clone(), end, keepalive: cfg.keepalive_interval };
     let work = async {
         let started = match transport {
@@ -1013,33 +1134,66 @@ fn signal_text(sig: &russh::Sig, core: bool, msg: &str) -> String {
     format!("ended by signal {name}{}{}", if core { ", core dumped" } else { "" }, if msg.is_empty() { String::new() } else { format!(": {msg}") })
 }
 
+/// The jump hosts of a session, the first one to connect to first. A jump
+/// host that no longer exists is an error: going around it would send the
+/// password somewhere else.
+fn jump_route(session: &Value) -> Result<Vec<Value>> {
+    const MAX: usize = 8;
+    let mut route: Vec<Value> = vec![];
+    let mut at = session;
+    while let Some(j) = at.get("jump").filter(|j| j.is_object()) {
+        let Some(js) = j.get("session").filter(|v| v.is_object()) else {
+            if j.get("circle").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(diag("The jump hosts of this session lead in a circle", Some("check which jump host each of them uses")));
+            }
+            let of = if route.is_empty() { "this session".to_string() } else { format!("the jump host {}", s(at.get("name"))) };
+            return Err(diag(format!("The jump host of {of} no longer exists"), Some("choose another jump host in the session, or \"None\" to connect directly")));
+        };
+        if s(js.get("protocol")) != "ssh" && js.get("protocol").is_some() {
+            return Err(diag(format!("The jump host {} is not an SSH session", s(js.get("name"))), Some("choose another jump host in the session")));
+        }
+        if route.len() == MAX {
+            return Err(diag("The jump hosts of this session lead in a circle", Some("check which jump host each of them uses")));
+        }
+        route.push(js.clone());
+        at = js;
+    }
+    route.reverse();
+    Ok(route)
+}
+
 pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver<Cmd>) -> Result<()> {
     let session = conn.session.clone();
     let ev = conn.ev.clone();
     let end: EndSlot = Arc::new(Mutex::new(None));
-    let mut jump = None;
-    let tunnel = match session.get("jump").and_then(|j| j.get("session")).filter(|v| v.is_object()) {
-        Some(js) => {
-            let jname = [s(js.get("name")), s(js.get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_else(|| "?".into());
-            let target = host_port(&s(session.get("host")), port_of(&session));
-            let user = s(session.get("username"));
-            ev.info(format!("Connecting to {target}{} via jump host {jname}", if user.is_empty() { String::new() } else { format!(" as {user}") }));
-            let jev = ev.prefixed(&format!("Jump host {jname}: "));
-            let jsecret = mgr.secret_for(js, None);
-            let jh = connect_client(&mgr, &conn, &jev, js, &jsecret, None, end.clone()).await.map_err(|e| {
-                let mut d = explain(&e);
-                d.text = format!("Jump host {jname}: {}", d.text);
-                anyhow::Error::new(d)
-            })?;
-            let ch = jh.channel_open_direct_tcpip(s(session.get("host")), port_of(&session) as u32, "127.0.0.1", 0).await.map_err(|e| open_failed(e, &format!("Jump host {jname}"), &target))?;
-            jev.info(format!("Tunnel to {target} open"));
-            jump = Some(Arc::new(jh));
-            Some(ch.into_stream())
-        }
-        None => None,
-    };
+    let route = jump_route(&session)?;
+    let title = |js: &Value| [s(js.get("name")), s(js.get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_else(|| "?".into());
+    if !route.is_empty() {
+        let target = host_port(&s(session.get("host")), port_of(&session));
+        let user = s(session.get("username"));
+        let via = route.iter().map(title).collect::<Vec<_>>().join(", then ");
+        ev.info(format!("Connecting to {target}{} via jump host {via}", if user.is_empty() { String::new() } else { format!(" as {user}") }));
+    }
+    let mut jumps: Vec<Arc<Handle<Handler>>> = vec![];
+    let mut tunnel = None;
+    for (i, js) in route.iter().enumerate() {
+        let jname = title(js);
+        let jev = ev.prefixed(&format!("Jump host {jname}: "));
+        let jsecret = mgr.secret_for(js, None);
+        let jh = connect_client(&mgr, &conn, &jev, js, &jsecret, tunnel.take(), end.clone()).await.map_err(|e| {
+            let mut d = explain(&e);
+            d.text = format!("Jump host {jname}: {}", d.text);
+            anyhow::Error::new(d)
+        })?;
+        let next = route.get(i + 1).unwrap_or(&session);
+        let target = host_port(&s(next.get("host")), port_of(next));
+        let ch = jh.channel_open_direct_tcpip(s(next.get("host")), port_of(next) as u32, "127.0.0.1", 0).await.map_err(|e| open_failed(e, &format!("Jump host {jname}"), &target))?;
+        jev.info(format!("Tunnel to {target} open"));
+        jumps.insert(0, Arc::new(jh));
+        tunnel = Some(ch.into_stream());
+    }
     let h = connect_client(&mgr, &conn, &ev, &session, &conn.secret, tunnel, end.clone()).await?;
-    let client = Client { handle: Arc::new(h), jump };
+    let client = Client { handle: Arc::new(h), jumps };
     if conn.is_closed() {
         return Ok(());
     }
@@ -1067,27 +1221,39 @@ pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver
     let _ = conn.out.send(Out::Status("connected", describe(&session)));
     setup_forwards(&conn, &client);
     let _ = conn.out.send(Out::Connected { auto_login: false });
+    // Writing has a task of its own: a server that does not take a long paste
+    // until its output is read must not stop the reading.
+    let writer = tokio::spawn(async move {
+        while let Some(c) = cmds.recv().await {
+            let sent = match c {
+                Cmd::Write(b) => write.data_bytes(b).await,
+                Cmd::Resize(c, r) => write.window_change(c as u32, r as u32, 0, 0).await,
+            };
+            // The reader reports a lost connection.
+            if sent.is_err() {
+                return;
+            }
+        }
+    });
+    conn.add_task(writer.abort_handle());
     let mut exit: Option<String> = None;
     loop {
-        tokio::select! {
-            m = read.wait() => match m {
-                Some(ChannelMsg::Data { data }) => { let _ = conn.out.send(Out::Data(data.to_vec())); }
-                Some(ChannelMsg::ExtendedData { data, .. }) => { let _ = conn.out.send(Out::Data(data.to_vec())); }
-                Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(format!("exit status {exit_status}")),
-                Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, .. }) => exit = Some(signal_text(&signal_name, core_dumped, &error_message)),
-                Some(ChannelMsg::Close) => {
-                    let why = exit.as_deref().map(|x| format!(" ({x})")).unwrap_or_default();
-                    let _ = conn.out.send(Out::End(format!("The server closed the session{why}")));
-                    break;
-                }
-                None => { let _ = conn.out.send(Out::End(lost_reason(&end).await)); break; }
-                _ => {}
-            },
-            c = cmds.recv() => match c {
-                Some(Cmd::Write(b)) => write.data(&b[..]).await?,
-                Some(Cmd::Resize(c, r)) => write.window_change(c as u32, r as u32, 0, 0).await?,
-                None => break,
-            },
+        conn.flow.ready().await;
+        match read.wait().await {
+            Some(ChannelMsg::Data { data }) => conn.output(data.to_vec()),
+            Some(ChannelMsg::ExtendedData { data, .. }) => conn.output(data.to_vec()),
+            Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(format!("exit status {exit_status}")),
+            Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, .. }) => exit = Some(signal_text(&signal_name, core_dumped, &error_message)),
+            Some(ChannelMsg::Close) => {
+                let why = exit.as_deref().map(|x| format!(" ({x})")).unwrap_or_default();
+                let _ = conn.out.send(Out::End(format!("The server closed the session{why}")));
+                break;
+            }
+            None => {
+                let _ = conn.out.send(Out::End(lost_reason(&end).await));
+                break;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1096,7 +1262,7 @@ pub async fn run(mgr: Arc<Manager>, conn: Arc<Conn>, mut cmds: UnboundedReceiver
 impl Client {
     pub async fn close(&self) {
         let _ = self.handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
-        if let Some(j) = &self.jump {
+        for j in &self.jumps {
             let _ = j.disconnect(russh::Disconnect::ByApplication, "", "en").await;
         }
     }
@@ -1131,7 +1297,11 @@ fn setup_forwards(conn: &Arc<Conn>, client: &Client) {
         }
         let lp = lp as u16;
         let lh = s(f.get("listenHost"));
-        let lh = if lh.is_empty() { "127.0.0.1".to_string() } else { lh };
+        let lh = match lh.trim() {
+            "" | "localhost" => "127.0.0.1".to_string(),
+            "*" => "0.0.0.0".to_string(),
+            other => other.trim_matches(['[', ']']).to_string(),
+        };
         let dynamic = s(f.get("type")) == "D";
         let dest_host = s(f.get("destHost"));
         let dest_port = num(f.get("destPort")) as u32;
@@ -1175,12 +1345,98 @@ fn setup_forwards(conn: &Arc<Conn>, client: &Client) {
     }
 }
 
-async fn forward(handle: Arc<Handle<Handler>>, mut sock: tokio::net::TcpStream, peer: std::net::SocketAddr, host: String, port: u32) -> Result<()> {
+async fn forward(handle: Arc<Handle<Handler>>, sock: tokio::net::TcpStream, peer: std::net::SocketAddr, host: String, port: u32) -> Result<()> {
     let target = host_port(&host, port as u16);
     let ch = handle.channel_open_direct_tcpip(host, port, peer.ip().to_string(), peer.port() as u32).await.map_err(|e| open_failed(e, "The server", &target))?;
-    let mut st = ch.into_stream();
-    tokio::io::copy_bidirectional(&mut sock, &mut st).await?;
-    Ok(())
+    relay(sock, ch, &target).await
+}
+
+/// What a forwarded connection may keep in memory for a local program that
+/// reads more slowly than the server sends.
+const RELAY_BUFFER: usize = 64 * 1024 * 1024;
+const RELAY_STALL: Duration = Duration::from_secs(5);
+
+/// Copies between a local program and its channel. All channels of a
+/// connection share one queue in the SSH library: a channel nobody reads
+/// stops the terminal and SFTP too. So what arrives is taken at once, and a
+/// program that has stopped reading loses its connection when the buffer is full.
+async fn relay(sock: tokio::net::TcpStream, ch: russh::Channel<russh::client::Msg>, target: &str) -> Result<()> {
+    let (mut from_server, to_server) = ch.split();
+    let (mut from_app, mut to_app) = sock.into_split();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let queued = AtomicUsize::new(0);
+    let taken = tokio::sync::Notify::new();
+    let upload = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match from_app.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if to_server.data_bytes(buf[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = to_server.eof().await;
+    };
+    let receive = async {
+        let tx = tx;
+        while let Some(m) = from_server.wait().await {
+            match m {
+                ChannelMsg::Data { data } => {
+                    queued.fetch_add(data.len(), Ordering::SeqCst);
+                    if tx.send(data).is_err() {
+                        break;
+                    }
+                    while queued.load(Ordering::SeqCst) > RELAY_BUFFER {
+                        if tokio::time::timeout(RELAY_STALL, taken.notified()).await.is_err() {
+                            return Err(diag(format!("The local program stopped reading from {target} - connection closed, so that the session goes on"), None));
+                        }
+                    }
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let deliver = async {
+        while let Some(data) = rx.recv().await {
+            for part in data.chunks(64 * 1024) {
+                if to_app.write_all(part).await.is_err() {
+                    return;
+                }
+                queued.fetch_sub(part.len(), Ordering::SeqCst);
+                taken.notify_one();
+            }
+        }
+        let _ = to_app.shutdown().await;
+    };
+    let download = async {
+        tokio::pin!(deliver);
+        tokio::pin!(receive);
+        tokio::select! {
+            // The program is gone.
+            _ = &mut deliver => Ok(()),
+            r = &mut receive => {
+                r?;
+                deliver.await;
+                Ok(())
+            }
+        }
+    };
+    let r = {
+        tokio::pin!(upload);
+        tokio::pin!(download);
+        tokio::select! {
+            r = &mut download => r,
+            // Half closed: the rest of the answer still comes.
+            _ = &mut upload => download.await,
+        }
+    };
+    let _ = to_server.close().await;
+    r
 }
 
 /// Minimal SOCKS5 (no authentication, CONNECT only) for dynamic forwarding.
@@ -1224,8 +1480,7 @@ async fn socks5(handle: Arc<Handle<Handler>>, mut sock: tokio::net::TcpStream) -
     match handle.channel_open_direct_tcpip(host.clone(), port as u32, "127.0.0.1", 0).await {
         Ok(ch) => {
             sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            let mut st = ch.into_stream();
-            tokio::io::copy_bidirectional(&mut sock, &mut st).await?;
+            relay(sock, ch, &host_port(&host, port)).await?;
         }
         Err(e) => {
             sock.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?;

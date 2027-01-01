@@ -15,7 +15,7 @@ portable-pty = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa", "des", "dsa"] }
-russh-sftp = "4"
+russh-sftp = { version = "4", features = ["raw-string"] }
 serialport = { version = "4", default-features = false }
 tokio = { version = "1", features = ["full"] }
 aes = "0.8"
@@ -46,7 +46,7 @@ open = "5"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_System_ApplicationInstallationAndServicing"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_ApplicationInstallationAndServicing"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }

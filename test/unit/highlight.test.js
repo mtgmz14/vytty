@@ -108,3 +108,47 @@ test('profiles: general ones first, the preview follows the prompts', () => {
   assert.doesNotMatch(H.preview(sample, 'linux', []).split('\n')[4], /GigabitEthernet1\/0\/1\x1b/);
   assert.match(H.colorize('worker-5c 0/1 CrashLoopBackOff 14', 'linux', []), /\x1b\[31mCrashLoopBackOff\x1b\[0m/);
 });
+
+test('blank lines and very long lines do not hold up the window', () => {
+  const time = (text, profile) => {
+    const t = Date.now();
+    const hl = new H.Highlighter(profile, []);
+    let out = '';
+    hl.process(text, (x) => { out += x; });
+    assert.strictEqual(strip(out).length + hl.pending.length, text.length);
+    clearTimeout(hl.timer);
+    return Date.now() - t;
+  };
+  for (const profile of ['auto', 'cisco-ios', 'cisco-nxos']) {
+    for (const [name, text] of Object.entries({
+      'blank lines': '\r\n'.repeat(131072), 'blank lines with spaces': '   \r\n'.repeat(52428), spaces: ' '.repeat(262144),
+      'one long word': 'a-'.repeat(131072), 'one long line': 'no error 10.0.0.1 '.repeat(14563), numbers: '1'.repeat(262144), colons: 'ab:'.repeat(87381),
+    })) {
+      const ms = time(text, profile);
+      assert.ok(ms < 1500, `${name}, ${profile}: ${ms} ms`);
+    }
+  }
+});
+
+test('attributes set by the server survive', () => {
+  const run = (hl, data) => { let out = ''; hl.process(data, (t) => { out += t; }); return out; };
+  // Not painted while anything is still on: the reset after a word would end it.
+  for (const text of ['\x1b[41;37mfail\x1b[39m error in red bar', '\x1b[1;44mx\x1b[22m error', '\x1b[7;1mx\x1b[22m error', '\x1b[48;5;31mx\x1b[39m error', '\x1b[4:3mx\x1b[39m error']) {
+    assert.strictEqual(run(new H.Highlighter('linux', []), `${text}\r\n`), `${text}\r\n`);
+  }
+  for (const text of ['\x1b[41;37mx\x1b[39;49m', '\x1b[1mx\x1b[22m', '\x1b[38;2;1;2;3mx\x1b[39m', '\x1b[mx', '\x1b[1;31mx\x1bc', '\x1b7\x1b[31mx\x1b8']) {
+    assert.match(run(new H.Highlighter('linux', []), `${text} error \r\n`), /\x1b\[31merror\x1b\[0m/, JSON.stringify(text));
+  }
+  // A connection that broke in vim: the next one starts clean.
+  const hl = new H.Highlighter('linux', []);
+  run(hl, '\x1b[?1049h\x1b[31m error');
+  hl.reset();
+  assert.match(run(hl, ' error \r\n'), /\x1b\[31merror/);
+});
+
+test('a custom rule sees one line at a time, and not all of a very long one', () => {
+  const rules = [{ pattern: '\\s+ORDER', style: 'red' }];
+  assert.strictEqual(H.colorize('x\nORDER', 'none', rules), 'x\nORDER');
+  assert.match(H.colorize('x\n ORDER', 'none', rules), /\x1b\[31m ORDER/);
+  assert.strictEqual(H.colorize(`${'x'.repeat(5000)} ORDER`, 'none', rules), `${'x'.repeat(5000)} ORDER`);
+});

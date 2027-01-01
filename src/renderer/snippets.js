@@ -1,7 +1,7 @@
 'use strict';
 // Snippets / macros: saved command text sent to the active tab (or all multi-exec tabs).
 (() => {
-  const { el, help, $, icon, modal, confirmBox, contextMenu, toast, uid } = UI;
+  const { el, pressable, help, $, icon, modal, confirmBox, contextMenu, toast, uid } = UI;
 
   // \n and \r = Enter, \t = Tab, \\ = backslash, \xNN = raw byte (e.g. \x03 = Ctrl+C)
   const expand = (text) => text.replace(/\\(n|r|t|\\|x[0-9a-fA-F]{2})/g, (_, c) => {
@@ -46,7 +46,7 @@
       scroll.replaceChildren(el('div.panel-empty', el('button.btn.small.primary', { on: { click: () => edit() } }, icon('plus', 14), 'New snippet')));
       return;
     }
-    scroll.replaceChildren(...list.map((sn) => el('div.snippet', {
+    scroll.replaceChildren(...list.map((sn) => pressable(el('div.snippet', {
       title: `${sn.text}\n\nClick to send${App.multiExec ? ' to all multi-exec tabs' : ''}`,
       on: {
         click: () => run(sn),
@@ -65,7 +65,7 @@
           ]);
         },
       },
-    }, icon('code', 14), el('div.body', el('span.name', { text: sn.name }), el('span.text', { text: sn.text })), el('span.run', icon('play', 12)))));
+    }, icon('code', 14), el('div.body', el('span.name', { text: sn.name }), el('span.text', { text: sn.text })), el('span.run', icon('play', 12))))));
   }
 
   function init() {

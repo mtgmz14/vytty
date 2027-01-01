@@ -8,6 +8,7 @@ mod dialogs;
 mod dragdrop;
 #[cfg(debug_assertions)]
 mod e2e;
+mod watch;
 #[cfg(windows)]
 mod win;
 mod winstate;
@@ -53,6 +54,13 @@ pub struct App {
     /// The window's restored size and position (window-state.json).
     pub win_state: Mutex<Option<vytty_core::winstate::WindowState>>,
     pub win_changes: AtomicU64,
+    pub watch: watch::Watch,
+    /// The page crashed and was loaded again (it tells the user).
+    pub reloaded: AtomicBool,
+    /// The UI reported that it cannot start (and shows why).
+    pub failed: AtomicBool,
+    /// Damaged data files found at the start (store.rs).
+    pub damaged: Vec<serde_json::Value>,
 }
 
 impl App {
@@ -129,26 +137,63 @@ fn start(launch: Launch, e2e: Option<PathBuf>) -> Arc<App> {
     let dev_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("data");
     let user_dirs = UserDirs::from_system();
     // Before anything opens a file in it (the web view's profile is in there).
-    let location = vytty_core::datadir::resolve(&launch, &user_dirs, &dev_dir);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut location = vytty_core::datadir::resolve(&launch, &user_dirs, &dev_dir);
+    #[cfg(windows)]
+    while let Some(dir) = &location.missing {
+        let text = format!(
+            "The data folder is not available:\n{}\n\nConnect its drive or network share and choose Try Again. Continue uses this folder for now:\n{}",
+            dir.display(),
+            location.dir.display()
+        );
+        match win::ask_again("Vytty", &text) {
+            win::Answer::Again => location = vytty_core::datadir::resolve(&launch, &user_dirs, &dev_dir),
+            win::Answer::Continue => break,
+            win::Answer::Cancel => std::process::exit(0),
+        }
+    }
     if let Some(n) = &location.notice {
         eprintln!("[vytty] {}", n.text);
     }
-    let paths = Paths::new(location.dir.clone());
+    let paths = Paths::new(location.dir.clone()).local_webview(location.source, &user_dirs);
     if let Err(e) = paths.ensure_dirs() {
         fatal("Vytty", &format!("Cannot create the data folder {}: {e}", paths.data_dir.display()));
     }
+    #[cfg_attr(not(windows), allow(clippy::never_loop))]
+    let damaged = loop {
+        match vytty_core::store::check_files(&paths) {
+            Ok(d) => break d,
+            // Starting without it would end with an empty file in its place.
+            Err(e) => {
+                let text = format!("{e}\n\nIt may be in use, or in a cloud folder and not on this computer. Vytty does not start without it, so that nothing is lost.");
+                #[cfg(windows)]
+                if !launch.smoke_test && win::ask_retry("Vytty", &text) {
+                    continue;
+                }
+                fatal("Vytty", &text);
+            }
+        }
+    };
     let store = Arc::new(Store::new(paths.clone()));
     let settings = Arc::new(RwLock::new(store.get_settings()));
     let logger = Logger::new(paths.default_logs.clone());
     logger.configure(&settings.read().unwrap()["logging"]);
-    let vault = Arc::new(Vault::new(paths.vault.clone()));
+    let marks = user_dirs.config.as_ref().map(|c| c.join("Vytty").join("vault-marks.json"));
+    let vault = Arc::new(Vault::with_marks(paths.vault.clone(), marks));
     let channel: Arc<Mutex<Option<Channel<Event>>>> = Arc::new(Mutex::new(None));
     let ch2 = channel.clone();
     let ui = Ui::new(Arc::new(move |ev: Event| {
-        if let Some(c) = ch2.lock().unwrap().as_ref() {
+        // Sent without the lock: on the main thread this runs the web view.
+        let c = ch2.lock().unwrap().clone();
+        if let Some(c) = c {
             let _ = c.send(ev);
         }
     }));
+    let (log_ui, log_ref) = (ui.clone(), Arc::downgrade(&logger));
+    logger.on_state(move |problem| {
+        let dir = log_ref.upgrade().map(|l| l.log_dir().to_string_lossy().to_string()).unwrap_or_default();
+        log_ui.emit(Event::LogState { dir, problem: problem.map(String::from) });
+    });
     let mgr = Manager::new(ui.clone(), store.clone(), vault.clone(), settings.clone(), logger.clone());
     let updater = Arc::new(Updater::new(launch.clone(), paths.clone(), env!("CARGO_PKG_VERSION")));
     let first_urls = vytty_core::urlhandler::urls_from_args(&std::env::args().collect::<Vec<_>>());
@@ -174,6 +219,10 @@ fn start(launch: Launch, e2e: Option<PathBuf>) -> Arc<App> {
         e2e,
         win_state: Mutex::new(None),
         win_changes: AtomicU64::new(0),
+        watch: watch::Watch::default(),
+        reloaded: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        damaged,
     })
 }
 
@@ -189,6 +238,11 @@ pub fn run() {
     if launch.install_mode() == Some(vytty_core::paths::InstallMode::Msi) {
         win::set_app_id(vytty_core::msi::APP_ID);
     }
+    // Not the folder the program is in: Windows looks there for libraries, and a
+    // relative path would write there.
+    if cfg!(windows) && packaged {
+        let _ = std::env::set_current_dir(dragdrop::home());
+    }
     let smoke = launch.smoke_test;
     let e2e: Option<PathBuf> = if cfg!(debug_assertions) { std::env::var_os("VYTTY_E2E").map(PathBuf::from) } else { None };
 
@@ -197,14 +251,16 @@ pub fn run() {
         // Plugins start before `setup`: a second copy hands its links over
         // and quits here, before it touches the data folder.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
+            let Some(st) = app.try_state::<Arc<App>>() else { return };
+            // Not before the UI is up: an empty window has no buttons to close it.
+            if st.ready.load(Ordering::SeqCst) || st.failed.load(Ordering::SeqCst) {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
             }
-            if let Some(st) = app.try_state::<Arc<App>>() {
-                st.open_urls(vytty_core::urlhandler::urls_from_args(&argv));
-            }
+            st.open_urls(vytty_core::urlhandler::urls_from_args(&argv));
         }));
     }
     let result = builder
@@ -221,7 +277,23 @@ pub fn run() {
                 .visible(false)
                 .background_color(tauri::window::Color(0x16, 0x17, 0x1a, 0xff))
                 .data_directory(st.paths.webview.clone())
+                .on_navigation(|url| {
+                    let ok = watch::is_own_page(url);
+                    if !ok {
+                        eprintln!("[vytty] not opened in the window: {}", url.scheme());
+                    }
+                    ok
+                })
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .devtools(true);
+            // A minimized or covered window goes on drawing: the terminal's
+            // answers let the connections read on (conn/flow.rs). The first
+            // switch is the default of the web view library.
+            if cfg!(windows) {
+                b = b.additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows",
+                );
+            }
             b = winstate::apply_to_builder(b, &place);
             // Development and test builds: page errors go to the terminal.
             if cfg!(debug_assertions) {
@@ -233,10 +305,25 @@ pub fn run() {
             if cfg!(windows) {
                 b = b.disable_drag_drop_handler();
             }
-            let window = b.build()?;
+            // Not with `?`: Tauri ends the process without a word then.
+            let window = match b.build() {
+                Ok(w) => w,
+                Err(e) => fatal("Vytty", &format!("The window cannot be created: {e}\n\nThe web view keeps its files in {}. Check that this folder can be written to.", st.paths.webview.display())),
+            };
             winstate::apply_to_window(&window, &place);
             #[cfg(windows)]
             win::install_file_path_bridge(&window, st.clone());
+            #[cfg(windows)]
+            win::watch_processes(&window, st.clone());
+            #[cfg(target_os = "linux")]
+            {
+                let (h, st) = (app.handle().clone(), st.clone());
+                let _ = window.with_webview(move |wv| {
+                    use webkit2gtk::WebViewExt;
+                    wv.inner().connect_web_process_terminated(move |_, why| watch::page_crashed(&h, &st, &format!("{why:?}")));
+                });
+            }
+            watch::start(app.handle(), &st);
             dragdrop::watch_native_drops(&window, st.clone());
             if st.launch.smoke_test {
                 // Fails the CI job if the UI never comes up.
@@ -257,7 +344,7 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if !st.allow_close.load(Ordering::SeqCst) && st.ready.load(Ordering::SeqCst) {
                         api.prevent_close();
-                        st.emit(Event::CloseRequest);
+                        watch::close_requested(window.app_handle(), &st);
                     } else if st.ready.load(Ordering::SeqCst) {
                         winstate::save_now(window, &st);
                     }
@@ -283,6 +370,12 @@ pub fn run() {
         // Quitting without closing the window first (an update, a moved data
         // folder): its state as it is now.
         Ok(app) => app.run(|app, event| {
+            // The very last moment, also when the user logs off from Windows.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app.try_state::<Arc<App>>() {
+                    st.mgr.close_all_and_wait(Duration::from_secs(1));
+                }
+            }
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 if let (Some(st), Some(w)) = (app.try_state::<Arc<App>>(), app.get_webview_window("main")) {
                     if st.ready.load(Ordering::SeqCst) {
@@ -300,13 +393,19 @@ pub fn on_ready(app: &tauri::AppHandle, st: &Arc<App>) {
     if st.launch.smoke_test {
         let mode = st.updater.mode().map(|m| m.as_str()).unwrap_or("dev");
         println!("SMOKE OK {} {}", env!("CARGO_PKG_VERSION"), mode);
-        let _ = std::fs::remove_dir_all(&st.paths.data_dir);
+        if st.location.source == vytty_core::paths::DataSource::Smoke {
+            let _ = std::fs::remove_dir_all(&st.paths.data_dir);
+        }
         app.exit(0);
         return;
     }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.set_focus();
+    }
+    st.watch.pong();
+    if st.reloaded.swap(false, Ordering::SeqCst) {
+        st.emit(Event::Notice { kind: "error".into(), text: "The window crashed and was loaded again. Its connections are closed.".into() });
     }
     if st.ready.swap(true, Ordering::SeqCst) {
         return;
@@ -348,7 +447,10 @@ pub fn app_info(st: &App, window: &tauri::WebviewWindow) -> Value {
         "dataDir": st.paths.data_dir,
         "data": datafolder::info(st),
         "logDir": st.logger.log_dir(),
+        "logProblem": st.logger.problem(),
         "platform": platform,
+        "windowsBuild": vytty_core::util::windows_build(),
+        "damaged": st.damaged,
         "capabilities": { "serial": true, "local": true },
         "install": st.updater.info(),
         "systemDark": window.theme().map(|t| t == tauri::Theme::Dark).unwrap_or(true),

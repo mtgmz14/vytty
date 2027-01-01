@@ -35,7 +35,7 @@
     const password = el('input.input', { type: 'password', value: current, autocomplete: 'new-password' });
     const show = el('button.icon-btn', { type: 'button', title: 'Show / hide', on: { click: () => { password.type = password.type === 'password' ? 'text' : 'password'; } } }, icon('key', 14));
     const auto = el('input', { type: 'checkbox', checked: cred ? cred.auto !== false : true });
-    const err = el('div.notice.danger.hidden');
+    const err = el('div.notice.danger.hidden', { role: 'alert' });
     const res = await modal({
       title: isNew ? 'New credential' : `Edit credential: ${cred.name}`,
       width: 480,

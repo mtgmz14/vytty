@@ -28,7 +28,9 @@ test('sign-release: arguments', () => {
   assert.deepStrictEqual(S.parseArgs(['v1.2.3'], env).tag, 'v1.2.3');
   assert.strictEqual(S.parseArgs(['1.2.3'], env).tag, 'v1.2.3');
   const o = S.parseArgs(['v1.2.3-beta.1', '--key', 'k.pem', '--repo', 'a/b', '--no-publish', '--skip-provenance'], env);
-  assert.deepStrictEqual(o, { tag: 'v1.2.3-beta.1', key: 'k.pem', repo: 'a/b', publish: false, provenance: false });
+  assert.deepStrictEqual(o, { tag: 'v1.2.3-beta.1', key: 'k.pem', repo: 'a/b', publish: false, provenance: false, gh: 'gh' });
+  assert.strictEqual(S.parseArgs(['v1.2.3', '--gh', '/x/gh'], env).gh, '/x/gh');
+  assert.strictEqual(S.parseArgs(['v1.2.3'], { VYTTY_GH: '/y/gh' }).gh, '/y/gh');
   assert.strictEqual(S.parseArgs(['v1.2.3'], { VYTTY_UPDATE_SIGNING_KEY_FILE: '/keys/x.pem' }).key, '/keys/x.pem');
   assert.throws(() => S.parseArgs([], env), /Usage/);
   assert.throws(() => S.parseArgs(['main'], env), /Usage/);
@@ -91,10 +93,8 @@ test('sign-release: provenance must name this repository, tag, workflow and comm
     },
   };
   const want = { repo: 'o/r', tag: 'v9.9.9', sha256: hash, commit: 'c0ffee' };
-  const response = { attestations: [{ bundle: { dsseEnvelope: { payload: Buffer.from(JSON.stringify(statement)).toString('base64') } } }, { bundle_url: 'https://example.invalid' }] };
-  const [parsed] = S.statementsFrom(response);
-  assert.strictEqual(S.statementsFrom(response).length, 1);
-  assert.ok(S.matchProvenance(parsed, want));
+  assert.ok(S.matchProvenance(statement, want));
+  assert.strictEqual(S.matchProvenance(statement, { ...want, commit: '' }), false);
 
   const change = (fn) => { const s = JSON.parse(JSON.stringify(statement)); fn(s); return S.matchProvenance(s, want); };
   assert.strictEqual(change((s) => { s.subject[0].digest.sha256 = 'b'.repeat(64); }), false);
@@ -103,5 +103,24 @@ test('sign-release: provenance must name this repository, tag, workflow and comm
   assert.strictEqual(change((s) => { s.predicate.buildDefinition.externalParameters.workflow.path = '.github/workflows/other.yml'; }), false);
   assert.strictEqual(change((s) => { s.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = 'bad'; }), false);
   assert.strictEqual(change((s) => { s.predicateType = 'https://example.com/other'; }), false);
-  assert.deepStrictEqual(S.statementsFrom({}), []);
+
+  // gh does the verifying: only what it confirmed counts, and every failure stops.
+  const file = '/tmp/x/Vytty-9.9.9.AppImage';
+  let asked;
+  const answer = (text) => (args) => { asked = args; return text; };
+  const ok = JSON.stringify([{ verificationResult: { statement } }]);
+  assert.match(S.provenance({ file, ...want, run: answer(ok) }), /actions\/runs\/1/);
+  assert.deepStrictEqual(asked, ['attestation', 'verify', file, '--repo', 'o/r', '--signer-workflow', 'o/r/.github/workflows/release.yml',
+    '--source-ref', 'refs/tags/v9.9.9', '--source-digest', 'c0ffee', '--deny-self-hosted-runners', '--format', 'json']);
+  assert.throws(() => S.provenance({ file, ...want, run: () => { throw new Error('gh attestation verify failed: no signature'); } }), /AppImage: no valid build provenance \(.*no signature/);
+  for (const text of ['', '[]', '{}', 'null', '[{}]', JSON.stringify([{ attestation: { bundle_url: 'https://example.invalid' } }])]) {
+    assert.throws(() => S.provenance({ file, ...want, run: answer(text) }), /provenance/, text);
+  }
+  assert.throws(() => S.provenance({ file, ...want, sha256: 'b'.repeat(64), run: answer(ok) }), /is not from/);
+});
+
+test('sign-release: needs a gh that can verify provenance', () => {
+  S.checkGh(() => 'Flags: --signer-workflow string --source-digest string');
+  assert.throws(() => S.checkGh(() => { throw new Error('unknown command "attestation"'); }), /cannot verify build provenance/);
+  assert.throws(() => S.checkGh(() => 'Flags: --signer-workflow string'), /cannot verify build provenance/);
 });

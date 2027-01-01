@@ -111,10 +111,11 @@ przed ich opublikowaniem albo sięgnąć po nieoficjalne narzędzia automatyzuj�
 ## Jak działa weryfikacja aktualizacji (od 0.10.0)
 
 1. Workflow wydania liczy `SHA256SUMS.txt` dla wszystkich plików. Listę podpisuje klucz Ed25519, którego część
-   publiczna jest wkompilowana w aplikację (`src/main/update-keys.js`). Podpis powstaje na jeden z dwóch sposobów:
+   publiczna jest wkompilowana w aplikację (`update-keys.json`). Podpis powstaje na jeden z dwóch sposobów:
    - **klucz offline (domyślnie)**: bez sekretu `VYTTY_UPDATE_SIGNING_KEY` workflow zostawia wydanie jako szkic
      (*draft*), niewidoczny dla użytkowników i dla aktualizatora. Na komputerze z kluczem uruchamiasz
-     `npm run release:sign -- v0.11.0`. Skrypt pobiera pliki szkicu i sprawdza ich sumy oraz atestację pochodzenia
+     `npm run release:sign -- v0.11.0`. Potrzebne jest aktualne `gh` (z `attestation verify --source-digest`); inny
+     plik programu wskazuje opcja `--gh <plik>` albo zmienna `VYTTY_GH`. Skrypt pobiera pliki szkicu i sprawdza ich sumy oraz atestację pochodzenia
      (zbudował je workflow wydania z tego tagu i z tego commita). Potem podpisuje listę, wysyła sam podpis
      (`SHA256SUMS.txt.sig`) i publikuje wydanie. Klucz prywatny nie opuszcza komputera.
    - **klucz w CI**: gdy dodasz sekret `VYTTY_UPDATE_SIGNING_KEY`, workflow podpisuje i publikuje wydanie sam.

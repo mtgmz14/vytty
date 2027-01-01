@@ -8,6 +8,7 @@
 //! the end) and every error are events: a "[Vytty HH:MM:SS]" line in the
 //! terminal (grey, yellow for warnings, red for errors) and a plain line in
 //! the app-wide events log (see the logger).
+pub mod flow;
 pub mod local;
 pub mod serial;
 pub mod sftp;
@@ -265,6 +266,13 @@ pub enum Cmd {
     Resize(u16, u16),
 }
 
+/// Data from the window that a person did not type: the terminal's own
+/// answers and mouse / focus reports start with ESC, and a bare Enter only
+/// asks for a prompt.
+fn is_typing(data: &str) -> bool {
+    !data.starts_with('\x1b') && data.bytes().any(|b| b != b'\r' && b != b'\n')
+}
+
 /// From the backend to the pump.
 pub enum Out {
     Data(Vec<u8>),
@@ -287,10 +295,23 @@ pub struct Conn {
     /// SSH: the client, for SFTP and port forwards.
     pub ssh: Mutex<Option<ssh::Client>>,
     pub sftp: tokio::sync::Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
+    /// Stops the SFTP transfers that are running.
+    pub(crate) cancel_transfers: tokio::sync::Notify,
     /// No terminal: the connection only serves SFTP (folder sync).
     pub headless: bool,
     /// Progress and errors, for the terminal and the events log.
     pub ev: Events,
+    /// Output on its way to the terminal.
+    pub flow: flow::Flow,
+    /// The user typed something: auto-login leaves the rest to them.
+    typed: AtomicBool,
+    /// A question to the user was cancelled, or nobody has answered it.
+    pub(crate) unanswered: AtomicBool,
+    /// Why it could not connect.
+    pub(crate) failed: Mutex<Option<String>>,
+    /// Why to stop. Not part of the output queue, so it takes effect at once.
+    stop: Mutex<Option<String>>,
+    stopping: tokio::sync::Notify,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     kill: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
@@ -304,6 +325,16 @@ impl Conn {
     }
     pub fn note(&self, text: impl Into<String>) {
         let _ = self.out.send(Out::Note(text.into()));
+    }
+    /// Output for the terminal.
+    pub fn output(&self, data: Vec<u8>) {
+        self.flow.add(data.len());
+        let _ = self.out.send(Out::Data(data));
+    }
+    /// Ends the connection now, whatever is still queued.
+    pub fn stop(&self, reason: &str) {
+        self.stop.lock().unwrap().get_or_insert_with(|| reason.to_string());
+        self.stopping.notify_one();
     }
     pub fn add_task(&self, h: tokio::task::AbortHandle) {
         if self.is_closed() {
@@ -360,13 +391,16 @@ pub struct Manager {
     pub logger: Arc<Logger>,
     conns: Mutex<HashMap<String, Arc<Conn>>>,
     pub(crate) drag_cache: DragCache,
-    pub(crate) syncs: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    pub(crate) syncs: Mutex<HashMap<String, sync::Running>>,
     pub(crate) syncs_state: Mutex<HashMap<String, Value>>,
+    pub(crate) sync_answers: Mutex<HashMap<String, bool>>,
+    /// Sync jobs look again now.
+    pub(crate) sync_wake: tokio::sync::Notify,
 }
 
 impl Manager {
     pub fn new(ui: Arc<Ui>, store: Arc<Store>, vault: Arc<Vault>, settings: Arc<RwLock<Value>>, logger: Arc<Logger>) -> Arc<Self> {
-        Arc::new(Manager { ui, store, vault, settings, logger, conns: Mutex::new(HashMap::new()), drag_cache: Mutex::new(HashMap::new()), syncs: Mutex::new(HashMap::new()), syncs_state: Mutex::new(HashMap::new()) })
+        Arc::new(Manager { ui, store, vault, settings, logger, conns: Mutex::new(HashMap::new()), drag_cache: Mutex::new(HashMap::new()), syncs: Mutex::new(HashMap::new()), syncs_state: Mutex::new(HashMap::new()), sync_answers: Mutex::new(HashMap::new()), sync_wake: tokio::sync::Notify::new() })
     }
 
     pub fn setting(&self, path: &[&str]) -> Value {
@@ -412,11 +446,13 @@ impl Manager {
 
     /// Merges `patch` into the stored secret of `id` (ignored while the vault is locked).
     pub fn save_secret(&self, id: &str, patch: Obj) {
-        if let Ok(mut cur) = self.vault.get(id) {
-            for (k, v) in patch {
-                cur.insert(k, v);
-            }
-            let _ = self.vault.set(id, &cur);
+        let save = || {
+            let mut cur = self.vault.get(id)?;
+            cur.extend(patch);
+            self.vault.set(id, &cur)
+        };
+        if let Err(e) = save() {
+            self.ui.emit(Event::Notice { kind: "error".into(), text: format!("The password was not saved: {e}") });
         }
     }
 
@@ -449,13 +485,23 @@ impl Manager {
             closed: AtomicBool::new(false),
             ssh: Mutex::new(None),
             sftp: tokio::sync::Mutex::new(None),
+            cancel_transfers: tokio::sync::Notify::new(),
             headless,
             ev,
+            flow: flow::Flow::default(),
+            typed: AtomicBool::new(false),
+            unanswered: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            stop: Mutex::new(None),
+            stopping: tokio::sync::Notify::new(),
             tasks: Mutex::new(vec![]),
             kill: Mutex::new(vec![]),
         });
+        if headless {
+            conn.flow.release();
+        }
         if let Some(old) = self.conns.lock().unwrap().insert(id.clone(), conn.clone()) {
-            let _ = old.out.send(Out::End("Replaced".into()));
+            old.stop("Replaced");
         }
         self.status(&id, "connecting", &format!("Connecting: {desc}"));
         let log = SessionLog::new(self.logger.clone(), &log_name, &desc, log_enabled, &fallback_host(&session));
@@ -476,6 +522,7 @@ impl Manager {
             if let Err(e) = res {
                 let d = ssh::explain(&e);
                 c2.ev.fail(&d);
+                *c2.failed.lock().unwrap() = Some(d.text.clone());
                 let _ = c2.out.send(Out::End(format!("Error: {}", d.text)));
             }
         });
@@ -485,8 +532,18 @@ impl Manager {
     pub fn write(&self, id: &str, data: &str) {
         if let Some(c) = self.get(id) {
             if !c.is_closed() {
+                if is_typing(data) {
+                    c.typed.store(true, Ordering::SeqCst);
+                }
                 let _ = c.tx.send(Cmd::Write(data.as_bytes().to_vec()));
             }
+        }
+    }
+
+    /// conn:ack - the terminal has drawn `total` bytes of output.
+    pub fn drawn(&self, id: &str, total: u64) {
+        if let Some(c) = self.get(id) {
+            c.flow.drawn(total);
         }
     }
 
@@ -508,18 +565,42 @@ impl Manager {
 
     pub fn close(&self, id: &str) {
         if let Some(c) = self.get(id) {
-            let _ = c.out.send(Out::End("Closed by user".into()));
+            c.stop("Closed by user");
+        }
+    }
+
+    /// Connections open right now (without the folder syncs).
+    pub fn live(&self) -> usize {
+        self.conns.lock().unwrap().values().filter(|c| !c.headless).count()
+    }
+
+    /// The page was loaded again: nobody shows these connections any more
+    /// (folder syncs go on).
+    pub fn close_tabs(&self) {
+        let all: Vec<Arc<Conn>> = self.conns.lock().unwrap().values().filter(|c| !c.headless).cloned().collect();
+        for c in all {
+            c.stop("The window was loaded again");
         }
     }
 
     pub fn close_all(&self) {
-        for (_, t) in self.syncs.lock().unwrap().drain() {
-            t.abort();
+        for (_, r) in self.syncs.lock().unwrap().drain() {
+            r.abort();
         }
         let all: Vec<Arc<Conn>> = self.conns.lock().unwrap().values().cloned().collect();
         for c in all {
-            let _ = c.out.send(Out::End("Application closed".into()));
+            c.stop("Application closed");
         }
+    }
+
+    /// `close_all`, and waits a moment until every session log has its end.
+    pub fn close_all_and_wait(&self, timeout: Duration) {
+        self.close_all();
+        let end = Instant::now() + timeout;
+        while !self.conns.lock().unwrap().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.logger.flush();
     }
 
     /// Ends a connection for good: aborts its tasks, closes ports, removes its
@@ -528,6 +609,8 @@ impl Manager {
         if conn.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        conn.flow.release();
+        self.ui.cancel_for(&conn.id);
         for t in conn.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
@@ -555,7 +638,7 @@ impl Manager {
         if !conn.headless && reason != "Replaced" {
             let text = note_line(level, &time_stamp(), &short);
             log.write(&text);
-            self.ui.emit(Event::Data { id: conn.id.clone(), data: text });
+            self.ui.emit(Event::Data { id: conn.id.clone(), data: text, total: 0 });
         }
     }
 
@@ -567,20 +650,38 @@ impl Manager {
         let mut pending: Option<Out> = None;
         let opened = Instant::now();
         let mut connected: Option<Instant> = None;
+        // Bytes of output handled so far.
+        let mut total = 0u64;
         loop {
-            let deadline = startup.as_ref().map(|s| s.deadline);
+            let deadline = startup.as_ref().and_then(|s| s.deadline);
             let msg = if let Some(m) = pending.take() {
                 Some(m)
             } else {
                 tokio::select! {
-                    m = rx.recv() => m,
+                    biased;
+                    _ = conn.stopping.notified() => {
+                        // What has already arrived still belongs in the session log.
+                        for _ in 0..rx.len() {
+                            if let Ok(Out::Data(b)) = rx.try_recv() {
+                                log.write(&dec.push(&b));
+                            }
+                        }
+                        Some(Out::End(conn.stop.lock().unwrap().clone().unwrap_or_default()))
+                    }
                     _ = sleep_until_opt(deadline) => {
-                        if let Some(st) = startup.take() {
-                            self.fire_startup(&conn, st.lines);
+                        match startup.as_mut().map(|st| st.due()) {
+                            Some(true) => {
+                                if let Some(st) = startup.take() {
+                                    self.fire_startup(&conn, st.lines);
+                                }
+                            }
+                            Some(false) => conn.ev.quiet(Level::Info, "Startup commands: the last line asks for a login - waiting until it is done"),
+                            None => {}
                         }
                         continue;
                     }
                     _ = tick.tick() => { log.tick(); continue; }
+                    m = rx.recv() => m,
                 }
             };
             let Some(msg) = msg else {
@@ -591,11 +692,15 @@ impl Manager {
             };
             match msg {
                 Out::Data(bytes) => {
+                    total += bytes.len() as u64;
                     let mut text = dec.push(&bytes);
                     // Output that arrives in one burst goes to the window as one message.
                     loop {
                         match rx.try_recv() {
-                            Ok(Out::Data(more)) => text.push_str(&dec.push(&more)),
+                            Ok(Out::Data(more)) => {
+                                total += more.len() as u64;
+                                text.push_str(&dec.push(&more));
+                            }
                             Ok(other) => {
                                 pending = Some(other);
                                 break;
@@ -612,7 +717,7 @@ impl Manager {
                     log.write(&text);
                     if let Some(a) = auto.as_mut() {
                         // Events log only: a line in the terminal would land right after the prompt.
-                        match a.step(&text) {
+                        match a.step(&text, conn.typed.load(Ordering::SeqCst)) {
                             Some(AutoStep::Reply(reply, what)) => {
                                 conn.ev.quiet(Level::Info, what);
                                 self.write_bytes(&conn, reply.into_bytes());
@@ -621,16 +726,18 @@ impl Manager {
                             None => {}
                         }
                     }
-                    if let Some(st) = startup.as_mut() {
-                        if auto.as_ref().map(|a| a.done).unwrap_or(true) {
-                            st.deadline = Instant::now() + Duration::from_millis(800);
-                        }
+                    if auto.as_ref().is_some_and(|a| a.failed) && startup.take().is_some() {
+                        conn.ev.quiet(Level::Warn, "Startup commands not sent: the login failed");
+                        self.ui.emit(Event::Notice { kind: "warn".into(), text: format!("{}: startup commands not sent, the login failed", tab_name(&conn)) });
                     }
-                    self.ui.emit(Event::Data { id: conn.id.clone(), data: text });
+                    if let Some(st) = startup.as_mut() {
+                        st.output(&text, auto.as_ref().is_none_or(|a| a.done));
+                    }
+                    self.ui.emit(Event::Data { id: conn.id.clone(), data: text, total });
                 }
                 Out::Note(text) => {
                     log.write(&text);
-                    self.ui.emit(Event::Data { id: conn.id.clone(), data: text });
+                    self.ui.emit(Event::Data { id: conn.id.clone(), data: text, total: 0 });
                 }
                 Out::Status(state, message) => {
                     if state == "connected" && connected.is_none() {
@@ -653,7 +760,7 @@ impl Manager {
                     let text = s(conn.session.get("startupCommands"));
                     let lines: Vec<String> = text.trim().lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
                     if !text.trim().is_empty() {
-                        startup = Some(Startup { lines, deadline: Instant::now() + Duration::from_millis(800) });
+                        startup = Some(Startup::new(lines, auto_login, auto.is_none()));
                     }
                 }
                 Out::End(reason) => {
@@ -687,9 +794,67 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
+/// The name of a connection in messages.
+fn tab_name(conn: &Conn) -> String {
+    [s(conn.session.get("name")), s(conn.session.get("host"))].into_iter().find(|x| !x.is_empty()).unwrap_or_else(|| describe(&conn.session))
+}
+
+static CSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap());
+static USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(user ?name|login)\s*:\s*$").unwrap());
+static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)pass(word|code)?\s*:\s*$").unwrap());
+static LOGIN_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)((login|log in|authentication|authori[sz]ation|access|password|username|credentials)\b.{0,20}\b(invalid|incorrect|failed|failure|denied|rejected)|(invalid|incorrect|wrong|bad) (login|user ?name|password|credentials|secrets))").unwrap()
+});
+
+/// The end of the output without escape sequences, at most 400 characters.
+fn push_tail(tail: &mut String, text: &str) {
+    let start = text.char_indices().rev().nth(4000).map(|(i, _)| i).unwrap_or(0);
+    tail.push_str(&CSI.replace_all(&text[start..], ""));
+    if let Some((i, _)) = tail.char_indices().rev().nth(400) {
+        tail.drain(..i);
+    }
+}
+
+/// The last line with something on it.
+fn last_line(tail: &str) -> &str {
+    tail.rsplit(['\n', '\r']).find(|l| !l.trim().is_empty()).unwrap_or("")
+}
+
+/// The device waits for a login (or has just refused one).
+fn asks_for_login(tail: &str) -> bool {
+    let l = last_line(tail);
+    USER.is_match(l) || PASS.is_match(l) || LOGIN_FAILED.is_match(l)
+}
+
+/// Startup commands wait for a quiet moment after the login.
 struct Startup {
     lines: Vec<String>,
-    deadline: Instant,
+    deadline: Option<Instant>,
+    tail: String,
+}
+
+impl Startup {
+    const QUIET: Duration = Duration::from_millis(800);
+    /// Telnet and serial: a device that shows nothing at all.
+    const SILENT: Duration = Duration::from_secs(10);
+
+    /// `console`: the login (if any) happens in the terminal; `now`: no auto-login to wait for.
+    fn new(lines: Vec<String>, console: bool, now: bool) -> Self {
+        let wait = if console { Self::SILENT } else { Self::QUIET };
+        Startup { lines, deadline: now.then(|| Instant::now() + wait), tail: String::new() }
+    }
+
+    fn output(&mut self, text: &str, logged_in: bool) {
+        push_tail(&mut self.tail, text);
+        self.deadline = logged_in.then(|| Instant::now() + Self::QUIET);
+    }
+
+    /// The deadline passed: send now? Not into a login prompt - then more
+    /// output has to come first.
+    fn due(&mut self) -> bool {
+        self.deadline = None;
+        !asks_for_login(&self.tail)
+    }
 }
 
 /// Auto-login for Telnet / Serial: answers Username:/Password: prompts once.
@@ -700,6 +865,8 @@ struct AutoLogin {
     user_sent: bool,
     pass_sent: bool,
     done: bool,
+    /// The device refused the login.
+    failed: bool,
     started: Instant,
     /// After the login: a prompt for the username or password again means it failed.
     watch_until: Option<Instant>,
@@ -715,8 +882,11 @@ impl AutoLogin {
     fn arm(conn: &Conn, mgr: &Manager) -> Option<Self> {
         let username = s(conn.session.get("username"));
         let password = s(conn.secret.get("password"));
-        let _ = mgr;
-        if conn.session.get("autoLogin") == Some(&json!(false)) || (username.is_empty() && password.is_empty()) {
+        let on = match conn.session.get("autoLogin") {
+            Some(Value::Bool(b)) => *b,
+            _ => mgr.setting(&["telnet", "autoLogin"]).as_bool().unwrap_or(true),
+        };
+        if !on || (username.is_empty() && password.is_empty()) {
             return None;
         }
         Some(AutoLogin {
@@ -726,27 +896,36 @@ impl AutoLogin {
             username,
             password,
             done: false,
+            failed: false,
             started: Instant::now(),
             watch_until: None,
         })
     }
 
-    fn step(&mut self, text: &str) -> Option<AutoStep> {
-        static CSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap());
-        static USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(user ?name|login)\s*:\s*$").unwrap());
-        static PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)pass(word|code)?\s*:\s*$").unwrap());
+    /// `typed`: the user has typed something in the terminal.
+    fn step(&mut self, text: &str, typed: bool) -> Option<AutoStep> {
         if self.done && self.watch_until.is_none_or(|t| Instant::now() > t) {
             self.watch_until = None;
             return None;
+        }
+        if !self.done && typed {
+            self.done = true;
+            return Some(AutoStep::Note(Level::Info, "Auto-login: stopped, you are typing".into()));
         }
         if !self.done && self.started.elapsed() > Duration::from_secs(60) {
             self.done = true;
             return Some(AutoStep::Note(Level::Warn, "Auto-login: no login prompt within 60 s - stopped waiting".into()));
         }
-        self.tail.push_str(&CSI.replace_all(text, ""));
-        let n = self.tail.chars().count();
-        if n > 200 {
-            self.tail = self.tail.chars().skip(n - 200).collect();
+        push_tail(&mut self.tail, text);
+        let line = self.tail.rsplit(['\n', '\r']).next().unwrap_or("");
+        if crate::logger::host_from_prompt(line, true).is_some() {
+            // A shell: whatever asks for a password from here on is not the login.
+            self.watch_until = None;
+            if self.done {
+                return None;
+            }
+            self.done = true;
+            return Some(AutoStep::Note(Level::Info, "Auto-login: the shell is there, nothing more to send".into()));
         }
         if self.done {
             let again = if USER.is_match(&self.tail) {
@@ -757,11 +936,13 @@ impl AutoLogin {
                 return None;
             };
             self.watch_until = None;
+            self.failed = !typed;
             return Some(AutoStep::Note(Level::Warn, format!("Auto-login: the device asks for the {again} again - check the saved username and password")));
         }
         let mut reply = None;
         if self.user_sent && !self.username.is_empty() && USER.is_match(&self.tail) {
             self.done = true;
+            self.failed = true;
             return Some(AutoStep::Note(Level::Warn, "Auto-login: the device asks for the username again - check the saved username".into()));
         }
         if !self.user_sent && USER.is_match(&self.tail) {
@@ -870,19 +1051,74 @@ mod tests {
             user_sent: false,
             pass_sent: false,
             done: false,
+            failed: false,
             started: Instant::now(),
             watch_until: None,
         };
-        let Some(AutoStep::Reply(reply, what)) = a.step("User Access Verification\r\n\r\nUsername: ") else { panic!("username") };
+        let Some(AutoStep::Reply(reply, what)) = a.step("User Access Verification\r\n\r\nUsername: ", false) else { panic!("username") };
         assert_eq!(reply, "netops\r");
         assert_eq!(what, "Auto-login: username prompt seen, sent the username netops");
-        let Some(AutoStep::Reply(reply, what)) = a.step("netops\r\nPassword: ") else { panic!("password") };
+        let Some(AutoStep::Reply(reply, what)) = a.step("netops\r\nPassword: ", false) else { panic!("password") };
         assert_eq!(reply, "t3lnet\r");
         assert!(!what.contains("t3lnet"), "{what}");
-        assert!(a.done);
-        let Some(AutoStep::Note(Level::Warn, what)) = a.step("\r\n% Login invalid\r\n\r\nUsername: ") else { panic!("failed login") };
+        assert!(a.done && !a.failed);
+        let Some(AutoStep::Note(Level::Warn, what)) = a.step("\r\n% Login invalid\r\n\r\nUsername: ", false) else { panic!("failed login") };
         assert!(what.contains("asks for the username again"), "{what}");
-        assert!(a.step("Username: ").is_none(), "said once");
+        assert!(a.failed);
+        assert!(a.step("Username: ", false).is_none(), "said once");
+    }
+
+    #[test]
+    fn auto_login_ends_at_the_shell_or_when_the_user_types() {
+        let new = || AutoLogin {
+            tail: String::new(),
+            username: "netops".into(),
+            password: "t3lnet".into(),
+            user_sent: false,
+            pass_sent: false,
+            done: false,
+            failed: false,
+            started: Instant::now(),
+            watch_until: None,
+        };
+        // A device that needs no login: later prompts are not the login.
+        let mut a = new();
+        assert!(matches!(a.step("Welcome\r\nrouter1>", false), Some(AutoStep::Note(Level::Info, _))));
+        assert!(a.done && !a.failed);
+        assert!(a.step("telnet other\r\nUsername: ", false).is_none());
+        assert!(a.step("x\r\nPassword: ", false).is_none());
+        // The user logs in by hand.
+        let mut a = new();
+        assert!(a.step("banner\r\n", false).is_none());
+        assert!(matches!(a.step("Username: ", true), Some(AutoStep::Note(Level::Info, _))));
+        assert!(a.step("bob\r\nPassword: ", true).is_none());
+        assert!(is_typing("x") && is_typing("show\r") && !is_typing("\r") && !is_typing("\x1b[3;8R") && !is_typing(""));
+    }
+
+    #[test]
+    fn startup_commands_wait_for_the_login() {
+        let mut st = Startup::new(vec!["enable".into()], true, true);
+        assert!(st.deadline.unwrap() > Instant::now() + Duration::from_secs(5), "nothing shown yet");
+        st.output("\r\nUser Access Verification\r\n\r\nUsername: ", true);
+        assert!(st.deadline.is_some());
+        assert!(!st.due() && st.deadline.is_none(), "not into the login prompt");
+        st.output("bob\r\nPassword: ", true);
+        assert!(!st.due());
+        st.output("\r\n", true);
+        assert!(!st.due(), "the password was sent, the answer is not there yet");
+        st.output("% Login invalid\r\n\r\n", true);
+        assert!(!st.due());
+        st.output("Last login: Mon from 10.0.0.1\r\n\x1b[1mrouter1\x1b[0m#", true);
+        assert!(st.due());
+        let mut ssh = Startup::new(vec![], false, true);
+        assert!(ssh.due(), "SSH without a word from the server");
+        let mut waiting = Startup::new(vec![], true, false);
+        assert!(waiting.deadline.is_none(), "auto-login first");
+        waiting.output("Username: ", false);
+        assert!(waiting.deadline.is_none());
+        for ok in ["$ ", "login successful", "Failed login attempts: 0, last login: never\r\n$ "] {
+            assert!(!asks_for_login(ok), "{ok}");
+        }
     }
 
     #[tokio::test]

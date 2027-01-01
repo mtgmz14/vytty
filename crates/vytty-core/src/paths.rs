@@ -30,6 +30,24 @@ impl Paths {
         }
     }
 
+    /// The web view's profile of a release build: caches and what is folded in
+    /// the tree, for this computer only - not something to carry in Documents,
+    /// which may be synchronized or on a share. Takes along the one of 0.19.
+    pub fn local_webview(mut self, source: DataSource, dirs: &UserDirs) -> Self {
+        let Some(local) = dirs.local_data.as_ref().filter(|_| matches!(source, DataSource::Chosen | DataSource::Default)) else { return self };
+        let to = local.join("Vytty").join("WebView");
+        let old = std::mem::replace(&mut self.webview, to.clone());
+        if old.is_dir() {
+            if !to.exists() {
+                let _ = std::fs::create_dir_all(local.join("Vytty"));
+                let _ = std::fs::rename(&old, &to);
+            }
+            // Another drive, or both are there: only caches are lost.
+            let _ = std::fs::remove_dir_all(&old);
+        }
+        self
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.default_logs)?;
@@ -90,7 +108,7 @@ impl Launch {
             packaged,
             smoke_test: args.iter().any(|a| a == "--smoke-test"),
             appimage: std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
-            env_data_dir: std::env::var_os("VYTTY_DATA_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+            env_data_dir: std::env::var_os("VYTTY_DATA_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()).map(|p| std::path::absolute(&p).unwrap_or(p)),
             windows: cfg!(windows),
             msi,
         }
@@ -129,12 +147,13 @@ impl Launch {
     /// the smoke test's throw-away folder or ./data of a development build.
     /// `None` for a release build (see `datadir::resolve`).
     pub fn fixed_data_dir(&self, dev_dir: &Path) -> Option<(PathBuf, DataSource)> {
-        if let Some(d) = &self.env_data_dir {
-            return Some((d.clone(), DataSource::Env));
-        }
         // CI smoke test of a packaged build: never touch a real data folder.
+        // First, because that folder is deleted afterwards.
         if self.smoke_test {
             return Some((std::env::temp_dir().join(format!("vytty-smoke-{}", std::process::id())), DataSource::Smoke));
+        }
+        if let Some(d) = &self.env_data_dir {
+            return Some((d.clone(), DataSource::Env));
         }
         if !self.packaged {
             return Some((dev_dir.to_path_buf(), DataSource::Dev));
@@ -210,6 +229,20 @@ mod tests {
         let mut dev = l.clone();
         dev.packaged = false;
         assert_eq!(dev.install_mode(), None);
+    }
+
+    #[test]
+    fn the_web_view_profile_is_kept_on_this_computer() {
+        let root = std::env::temp_dir().join(format!("vytty-paths-{}", crate::util::uid()));
+        let (data, local) = (root.join("Documents/Vytty"), root.join("Local"));
+        std::fs::create_dir_all(data.join(".webview/x")).unwrap();
+        let dirs = UserDirs { local_data: Some(local.clone()), ..Default::default() };
+        let p = Paths::new(data.clone()).local_webview(DataSource::Env, &dirs);
+        assert_eq!(p.webview, data.join(".webview"), "a folder of its own brings its own profile");
+        let p = Paths::new(data.clone()).local_webview(DataSource::Default, &dirs);
+        assert_eq!(p.webview, local.join("Vytty/WebView"));
+        assert!(p.webview.join("x").is_dir() && !data.join(".webview").exists(), "moved along");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

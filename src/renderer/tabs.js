@@ -4,12 +4,21 @@
   const { el, $, icon, modal, confirmBox, inputBox, contextMenu, toast, uid, debounce } = UI;
   const byConn = new Map();
 
+  // The size chosen in the settings, plus Ctrl + / Ctrl - on top of it.
+  const fontSize = () => Math.max(6, Math.min(48, App.settings.fontSize + (App.settings.zoom || 0)));
+  // ConPTY (a local shell on Windows) draws its screen anew when its size
+  // changes (conpty.js), so it hears of a new size only when that is final.
+  const isConPty = (session) => session.protocol === 'local' && App.info.platform === 'win32';
+  // What a program may have left behind in the terminal when its connection
+  // broke: the other screen, mouse reports, bracketed paste, a hidden cursor...
+  const NO_MODES = `${['1', '9', '66', '1000', '1002', '1003', '1004', '1005', '1006', '1015', '1016', '2004', '2026'].map((m) => `\x1b[?${m}l`).join('')}\x1b>\x1b[4l\x1b[!p\x1b[?7h\x1b[?25h\x1b[0m`;
+
   function termOptions() {
     const s = App.settings;
     return {
       fontFamily: s.fontFamily,
-      fontSize: s.fontSize,
-      lineHeight: s.lineHeight,
+      fontSize: fontSize(),
+      lineHeight: Math.max(1, Math.min(2, s.lineHeight || 1)),
       cursorStyle: s.cursorStyle,
       cursorBlink: s.cursorBlink,
       scrollback: s.scrollback,
@@ -32,21 +41,42 @@
     } catch { /* ignore */ }
   }
 
+  // Says so once it is on the clipboard.
+  const copied = (text) => vytty.clipboard.write(text).then(() => toast('Copied', 'ok', 900), (e) => toast(`Not copied: ${e.message}`, 'error'));
+
   class Tab {
     constructor(session) {
       this.id = uid();
       this.source = session;
-      this.title = session.name || session.host || 'session';
       this.state = 'idle';
       this.statusText = '';
       this.connId = null;
       this.everConnected = false;
-      this.logEnabled = session.logging !== false;
-      this.hlProfile = session.highlight || App.settings.highlight.defaultProfile || 'auto';
+      this.ownTitle = false; // renamed, or painted another way, in this tab only
+      this.ownHighlight = false;
+      this.adopt(session);
       this.broadcast = true;
       this.sftpCwd = null;
       this.build();
     }
+
+    // What the tab takes from its session: when it opens and at every
+    // reconnect, so changes made in the editor count from then on.
+    adopt(session) {
+      this.source = session;
+      this.logEnabled = session.logging !== false;
+      if (!this.ownTitle) this.title = session.name || session.host || 'session';
+      if (!this.ownHighlight) this.hlProfile = session.highlight || App.settings.highlight.defaultProfile || 'auto';
+      if (!this.term) return;
+      this.titleEl.textContent = this.title;
+      this.tabEl.title = this.title;
+      this.colorEl.style.background = session.color || 'transparent';
+      this.hl.setProfile(this.hlProfile, App.settings.highlight.customRules);
+    }
+
+    // The session as it is saved now (edited meanwhile, perhaps).
+    current() { return (this.source.id && App.session(this.source.id)) || this.source; }
+    duplicate() { return App.openSession(this.current()); }
 
     // --------------------------------------------------------- DOM
     build() {
@@ -61,6 +91,9 @@
         macOptionIsMeta: true,
         smoothScrollDuration: 0,
         fastScrollModifier: 'shift',
+        // A link a program made (OSC 8): like any other, with Ctrl.
+        linkHandler: { activate: (e, uri) => { if (e.ctrlKey || e.metaKey) vytty.openExternal(uri); } },
+        ...(isConPty(this.source) && App.info.windowsBuild ? { windowsPty: { backend: 'conpty', buildNumber: App.info.windowsBuild }, reflowCursorLine: true } : {}),
       });
       this.fit = new FitAddon.FitAddon();
       this.search = new SearchAddon.SearchAddon();
@@ -82,7 +115,7 @@
         try {
           const bin = atob(payload.replace(/\s+/g, ''));
           const text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-          if (text) { vytty.clipboard.write(text); toast('Copied', 'ok', 900); }
+          if (text) copied(text);
         } catch { /* not base64 */ }
         return true;
       });
@@ -95,11 +128,30 @@
         }
         return true;
       });
+      // The first thing ConPTY does is to ask where the cursor is.
+      if (isConPty(this.source)) {
+        this.term.parser.registerCsiHandler({ final: 'n' }, (params) => {
+          if (params[0] === 6 && this.console !== this.connId) {
+            this.console = this.connId;
+            VyttyConPty.start(this.term);
+          }
+          return false;
+        });
+      }
       this.hl = new VyttyHighlight.Highlighter(this.hlProfile, App.settings.highlight.customRules);
       this.hl.onMode = () => App.emit('tab-state', this); // Auto found a network device, or left it
 
-      this.term.onData((d) => this.input(d));
-      this.term.onBinary((d) => this.input(d));
+      // Typed or pasted by the user, unlike the terminal's own answers (cursor
+      // position, colours, focus) - only that goes to the other multi-exec tabs.
+      let typed = false;
+      const core = this.term._core && this.term._core.coreService;
+      if (core && core.onUserInput) core.onUserInput(() => { typed = true; });
+      this.term.onData((d) => {
+        const own = core ? !typed || /^\x1b\[(?:<|M)/.test(d) : /^\x1b\[(?:[<MIO]|[?>\d;]*[Rcn])/.test(d);
+        typed = false;
+        this.input(d, own);
+      });
+      this.term.onBinary((d) => this.input(d, true)); // mouse reports only
       this.term.onResize(({ cols, rows }) => {
         if (this.connId) vytty.conn.resize(this.connId, cols, rows);
         if (App.active === this) App.emit('resize');
@@ -186,7 +238,7 @@
           contextmenu: (e) => { e.preventDefault(); this.menu(e.clientX, e.clientY, true); },
         },
       },
-      el('span.tab-color', { style: { background: this.source.color || 'transparent' } }),
+      (this.colorEl = el('span.tab-color', { style: { background: this.source.color || 'transparent' } })),
       this.dotEl,
       this.titleEl,
       el('span.bcast', { title: 'Receives multi-exec input' }, icon('broadcast', 12)),
@@ -205,20 +257,19 @@
     // ----------------------------------------------------- connection
     async connect() {
       if (this.connId) { byConn.delete(this.connId); vytty.conn.close(this.connId).catch(() => {}); }
-      const saved = this.source.id && App.session(this.source.id);
-      if (saved) {
-        this.source = saved;
-        saved.lastUsed = Date.now();
-        App.saveTree();
-      }
-      if (this.everConnected) this.term.write('\r\n\x1b[2m──── reconnecting ────\x1b[0m\r\n');
-      this.hl.reset();
-      this.connId = uid();
-      byConn.set(this.connId, this);
+      const session = this.current();
+      this.adopt(session);
+      if (session.id) App.touch(session);
+      const id = this.connId = uid();
+      this.acked = 0;
       this.setState('connecting', 'Connecting…');
-      this.fitNow();
+      if (this.everConnected) await this.leaveModes();
+      if (this.connId !== id || this.disposed) return; // connected again, or closed
+      this.hl.reset();
+      byConn.set(id, this);
+      this.fitNow(true);
       try {
-        await vytty.conn.open(this.connId, {
+        await vytty.conn.open(id, {
           session: App.resolveSession(this.source),
           cols: this.term.cols,
           rows: this.term.rows,
@@ -226,13 +277,31 @@
           logName: this.title,
         });
       } catch (e) {
-        this.closed(`Error: ${e.message}`);
+        if (this.connId === id) this.closed(`Error: ${e.message}`);
       }
     }
 
-    receive(data) {
+    // After the output of the old connection: its program is gone, the screen
+    // and the modes it used go too. The history stays.
+    async leaveModes() {
+      const drawn = () => new Promise((resolve) => this.term.write('', resolve));
+      await drawn();
+      if (this.disposed) return;
+      if (this.term.buffer.active.type === 'alternate') this.term.write('\x1b[?1049l');
+      this.term.write(`${NO_MODES}\r\n\x1b[2m──── reconnecting ────\x1b[0m\r\n`);
+      await drawn();
+    }
+
+    // `total`: bytes of output so far. The backend reads on when the terminal
+    // has drawn them, so it hears about it (not for every small piece).
+    receive(data, total) {
       if (App.settings.highlight.enabled && this.hlProfile !== 'none') this.hl.process(data, (t) => this.term.write(t));
       else this.term.write(data);
+      if (total && total - this.acked >= 32768) {
+        this.acked = total;
+        const id = this.connId;
+        this.term.write('', () => vytty.conn.ack(id, total));
+      }
       if (!this.wrap.classList.contains('active') && !this.tabEl.classList.contains('activity')) this.tabEl.classList.add('activity');
     }
 
@@ -255,14 +324,16 @@
       if (this.connId && this.state === 'connected') vytty.conn.write(this.connId, data);
     }
 
-    input(data) {
+    // `own`: only for this tab (what the terminal itself sends, a paste).
+    input(data, own) {
       if (this.state !== 'connected') return;
       if (data.includes('\r')) App.emit('terminal-enter', this);
-      if (App.multiExec && this.broadcast) {
-        for (const t of App.tabs) if (t.broadcast) t.send(data);
-      } else {
-        this.send(data);
-      }
+      for (const t of own || this.pasting ? [this] : this.targets()) t.send(data);
+    }
+
+    // The tabs that get what is typed here.
+    targets() {
+      return App.multiExec && this.broadcast ? App.tabs.filter((t) => t.broadcast || t === this) : [this];
     }
 
     // ------------------------------------------------------ clipboard
@@ -270,12 +341,16 @@
       if (!this.term.hasSelection()) return;
       let text = this.term.getSelection();
       if (App.settings.trimSelection) text = text.split('\n').map((l) => l.replace(/\s+$/, '')).join('\n');
-      vytty.clipboard.write(text);
-      toast('Copied', 'ok', 900);
+      copied(text);
     }
 
     async paste(textArg) {
-      let text = textArg ?? await vytty.clipboard.read();
+      const raw = textArg ?? await vytty.clipboard.read();
+      if (!raw || this.disposed) return;
+      // Control characters in copied text are commands for the shell (Escape
+      // ends the paste, Ctrl+letters act at once); only tabs and line ends stay.
+      let text = raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+      if (text !== raw) toast(`${raw.length - text.length} control character${raw.length - text.length === 1 ? '' : 's'} removed from the pasted text`, 'info', 3000);
       if (!text) return;
       const lines = text.replace(/\r?\n$|\r$/, '').split(/\r?\n|\r/);
       // A line break at the end is Enter: the (last) command runs at once.
@@ -297,7 +372,12 @@
         if (!ok) { this.focus(); return; }
         if (ok === 'trim') text = text.replace(/[\r\n]+$/, '');
       }
-      this.term.paste(text);
+      // Each tab pastes by itself: bracketed paste is on in some and off in others.
+      for (const t of this.targets()) {
+        if (t.disposed) continue;
+        t.pasting = true;
+        try { t.term.paste(text); } finally { t.pasting = false; }
+      }
       this.focus();
     }
 
@@ -309,15 +389,35 @@
       App.active = this;
       App.Split.layout();
       this.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      requestAnimationFrame(() => { this.fitNow(); this.focus(); });
+      // Only for the tab that is still the active one: focusing a pane
+      // activates it, and two of them would take turns for ever.
+      requestAnimationFrame(() => {
+        if (this.disposed) return;
+        this.fitNow();
+        if (App.active === this) this.focus();
+      });
       App.emit('tab-changed', this);
     }
 
     focus() { if (!UI.hasModal()) this.term.focus(); }
 
-    fitNow() {
+    // `now`: also where the size waits until it is final (ConPTY).
+    fitNow(now) {
+      clearTimeout(this.fitTimer);
       if (!this.wrap.classList.contains('active') || this.disposed) return;
+      if (this.connId && this.console === this.connId) {
+        if (!now) this.fitTimer = setTimeout(() => this.fitNow(true), 150);
+        else this.term.write('', () => this.fitConsole()); // what waits to be drawn is made for the old size
+        return;
+      }
       try { this.fit.fit(); } catch { /* not visible */ }
+    }
+
+    fitConsole() {
+      if (!this.wrap.classList.contains('active') || this.disposed) return;
+      const size = this.fit.proposeDimensions();
+      if (!size || !size.cols || !size.rows || (size.cols === this.term.cols && size.rows === this.term.rows)) return;
+      VyttyConPty.resize(this.term, size.cols, () => this.fit.fit());
     }
 
     setTitle(t) {
@@ -337,7 +437,7 @@
         if (finished) return;
         finished = true;
         input.replaceWith(this.titleEl);
-        if (save && input.value.trim()) this.setTitle(input.value.trim());
+        if (save && input.value.trim() && input.value.trim() !== this.title) { this.ownTitle = true; this.setTitle(input.value.trim()); }
         this.focus();
       };
       input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') done(true); if (e.key === 'Escape') done(false); });
@@ -347,6 +447,7 @@
 
     setHighlight(profile) {
       this.hlProfile = profile;
+      this.ownHighlight = true;
       this.hl.setProfile(profile, App.settings.highlight.customRules);
       App.emit('tab-state', this);
       toast(`Highlighting: ${VyttyHighlight.PROFILES[profile]} (applies to new output)`, 'info', 1800);
@@ -367,7 +468,7 @@
         !fromTab ? { label: 'Find…', icon: 'search', shortcut: App.keyFor('find'), action: () => App.emit('find') } : null,
         !fromTab ? '-' : null,
         { label: this.state === 'closed' ? 'Reconnect' : 'Reconnect (restart)', icon: 'refresh', shortcut: App.keyFor('reconnect'), action: () => this.connect() },
-        { label: 'Duplicate tab', icon: 'copy', shortcut: App.keyFor('duplicateTab'), action: () => App.openSession(this.source) },
+        { label: 'Duplicate tab', icon: 'copy', shortcut: App.keyFor('duplicateTab'), action: () => this.duplicate() },
         ...(fromTab ? App.Split.menuItems(this) : []),
         { label: 'Rename tab', icon: 'edit', action: () => this.rename() },
         saved ? { label: 'Edit session…', icon: 'settings', action: () => App.emit('edit-session', saved) } : { label: 'Save as session…', icon: 'plus', action: () => App.Sessions.saveAsSession(this.source, this) },
@@ -376,11 +477,11 @@
         { label: 'Highlighting', icon: 'code', submenu: Object.entries(VyttyHighlight.PROFILES).map(([k, n]) => ({ label: n, checked: this.hlProfile === k, action: () => this.setHighlight(k) })) },
         { label: 'Receive multi-exec input', icon: 'broadcast', checked: this.broadcast, action: () => this.toggleBroadcast() },
         { label: 'Clear scrollback', shortcut: App.keyFor('clear'), action: () => this.term.clear() },
-        { label: 'Reset terminal', action: () => this.term.reset() },
+        { label: 'Reset terminal', action: () => { this.term.reset(); this.hl.reset(); } },
         '-',
         { label: 'Close', icon: 'x', shortcut: App.keyFor('closeTab'), action: () => this.close() },
-        fromTab ? { label: 'Close others', action: () => App.tabs.filter((t) => t !== this).forEach((t) => t.close(true)) } : null,
-        fromTab ? { label: 'Close tabs to the right', action: () => App.tabs.slice(App.tabs.indexOf(this) + 1).forEach((t) => t.close(true)) } : null,
+        fromTab ? { label: 'Close others', action: () => closeMany(App.tabs.filter((t) => t !== this)) } : null,
+        fromTab ? { label: 'Close tabs to the right', action: () => closeMany(App.tabs.slice(App.tabs.indexOf(this) + 1)) } : null,
       ]);
     }
 
@@ -394,6 +495,7 @@
         if (r.checked) { App.settings.confirmCloseConnected = false; App.saveSettings(); }
       }
       this.disposed = true;
+      clearTimeout(this.fitTimer);
       if (this.connId) { byConn.delete(this.connId); vytty.conn.close(this.connId).catch(() => {}); }
       const idx = App.tabs.indexOf(this);
       if (idx === -1) return;
@@ -415,10 +517,24 @@
 
     applySettings() {
       const o = termOptions();
-      for (const [k, v] of Object.entries(o)) this.term.options[k] = v;
+      for (const [k, v] of Object.entries(o)) {
+        if (this.term.options[k] === v) continue;
+        try { this.term.options[k] = v; } catch (e) { console.error(e); } // one bad value: the others still count
+      }
       this.hl.setProfile(this.hlProfile, App.settings.highlight.customRules);
       this.fitNow();
     }
+  }
+
+  // Several tabs at once: one question for all that are connected.
+  async function closeMany(tabs) {
+    const live = tabs.filter((t) => t.state === 'connected');
+    if (live.length && App.settings.confirmCloseConnected) {
+      const r = await confirmBox('Close tabs', `${App.count(live.length, 'session is', 'sessions are')} still connected. Disconnect and close ${live.length === 1 ? 'it' : 'them'}?`, { okLabel: 'Close', checkbox: { label: 'Do not ask again' } });
+      if (!r.ok) return;
+      if (r.checked) { App.settings.confirmCloseConnected = false; App.saveSettings(); }
+    }
+    for (const t of tabs) t.close(true);
   }
 
   // ------------------------------------------------------------ app API
@@ -436,14 +552,17 @@
     const save = debounce(() => App.saveSettings(), 600);
     return (dir) => {
       const s = App.settings;
-      s.fontSize = dir === 0 ? 14 : Math.max(8, Math.min(32, s.fontSize + dir));
-      for (const t of App.tabs) { t.term.options.fontSize = s.fontSize; t.fitNow(); }
+      s.zoom = dir === 0 ? 0 : Math.max(8, Math.min(32, fontSize() + dir)) - s.fontSize;
+      for (const t of App.tabs) { t.term.options.fontSize = fontSize(); t.fitNow(); }
       App.emit('resize');
       save();
     };
   })();
 
-  App.on('settings', () => App.tabs.forEach((t) => t.applySettings()));
+  // New rules are tried out first (highlight.js); then the tabs get them.
+  const tryRules = () => VyttyHighlight.check(App.settings.highlight.customRules).then((news) => { if (news) App.emit('rules'); });
+  App.on('rules', () => App.tabs.forEach((t) => t.hl.setProfile(t.hlProfile, App.settings.highlight.customRules)));
+  App.on('settings', () => { App.tabs.forEach((t) => t.applySettings()); tryRules(); });
   App.on('theme', () => App.tabs.forEach((t) => { t.term.options.theme = App.theme.term; }));
   App.on('layout', () => requestAnimationFrame(() => App.Split.fit()));
   App.on('focus-terminal', () => App.active && App.active.focus());
@@ -453,7 +572,7 @@
     if (App.active && (!f || f === document.body || f.closest('.modal'))) App.active.focus();
   });
 
-  vytty.conn.onData((id, data) => { const t = byConn.get(id); if (t) t.receive(data); });
+  vytty.conn.onData((id, data, total) => { const t = byConn.get(id); if (t) t.receive(data, total); });
   vytty.conn.onStatus((id, state, msg) => { const t = byConn.get(id); if (t) t.status(state, msg); });
   vytty.conn.onClosed((id, reason) => { const t = byConn.get(id); if (t) t.closed(reason); });
 
@@ -550,7 +669,7 @@
   }
 
   App.Tabs = {
-    init() { initTabbar(); initFind(); App.Split.init(); },
+    init() { initTabbar(); initFind(); App.Split.init(); tryRules(); },
     Tab,
   };
 })();

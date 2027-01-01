@@ -22,12 +22,34 @@ pub fn decode_cp1252(buf: &[u8]) -> String {
     buf.iter().filter_map(|&b| cp1252_char(b)).collect()
 }
 
+/// Bytes in the code page of this Windows (1250 on a Polish one); elsewhere,
+/// where there is none, Windows-1252.
+pub fn decode_ansi(buf: &[u8]) -> String {
+    #[cfg(windows)]
+    if let Some(t) = decode_codepage(buf, windows::Win32::Globalization::CP_ACP) {
+        return t;
+    }
+    decode_cp1252(buf)
+}
+
+#[cfg(windows)]
+fn decode_codepage(buf: &[u8], page: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    if buf.is_empty() {
+        return Some(String::new());
+    }
+    let mut wide = vec![0u16; buf.len()];
+    // SAFETY: both buffers are slices that carry their lengths.
+    let n = unsafe { MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), buf, Some(&mut wide)) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]))
+}
+
 fn utf16(buf: &[u8], le: bool) -> String {
     let units: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) }).collect();
     String::from_utf16_lossy(&units)
 }
 
-/// UTF-16 (with BOM), UTF-8 (with or without BOM) or, failing that, Windows-1252.
+/// UTF-16 (with BOM), UTF-8 (with or without BOM) or, failing that, the code page of the system.
 pub fn decode_text(buf: &[u8]) -> String {
     if buf.starts_with(&[0xff, 0xfe]) {
         return utf16(&buf[2..], true);
@@ -40,7 +62,7 @@ pub fn decode_text(buf: &[u8]) -> String {
     }
     match std::str::from_utf8(buf) {
         Ok(t) => t.to_string(),
-        Err(_) => decode_cp1252(buf),
+        Err(_) => decode_ansi(buf),
     }
 }
 
@@ -182,8 +204,52 @@ impl TreeBuilder {
         bump(&mut self.skipped, type_label);
     }
 
+    /// Names and hosts come from a file: one line each, and only hosts that
+    /// can be one. A session without a usable host counts as skipped.
+    fn clean(&mut self) {
+        let text = |o: &mut Obj, k: &str| {
+            if let Some(Value::String(v)) = o.get_mut(k) {
+                if v.contains(char::is_control) {
+                    *v = crate::util::one_line(v).trim().to_string();
+                }
+            }
+        };
+        for f in &mut self.folders {
+            text(f, "name");
+        }
+        let mut bad = HashSet::new();
+        for s in &mut self.sessions {
+            for k in ["name", "username", "keyPath", "shell", "shellArgs", "serialPath"] {
+                text(s, k);
+            }
+            let remote = matches!(crate::util::s(s.get("protocol")).as_str(), "ssh" | "telnet");
+            if remote && !crate::util::host_ok(&crate::util::s(s.get("host"))) {
+                bad.insert(crate::util::s(s.get("id")));
+            }
+            if let Some(Value::Array(fw)) = s.get_mut("forwards") {
+                let ok = |f: &Value, k: &str| Some(crate::util::s(f.get(k))).is_none_or(|h| h.is_empty() || h == "*" || crate::util::host_ok(&h));
+                fw.retain(|f| ok(f, "listenHost") && ok(f, "destHost"));
+            }
+        }
+        for s in self.sessions.iter().filter(|s| bad.contains(&crate::util::s(s.get("id")))) {
+            self.imported = self.imported.saturating_sub(1);
+            bump(&mut self.skipped, "invalid host name");
+            self.notes.push(format!("{}: not a valid host name", crate::util::s(s.get("name"))));
+        }
+        self.sessions.retain(|s| !bad.contains(&crate::util::s(s.get("id"))));
+        for id in &bad {
+            self.secrets.remove(id);
+        }
+        for s in &mut self.sessions {
+            if s.get("jumpId").and_then(|v| v.as_str()).is_some_and(|j| bad.contains(j)) {
+                s.insert("jumpId".into(), Value::Null);
+            }
+        }
+    }
+
     /// Drops folders left without sessions (e.g. only skipped types inside).
-    pub fn result(self) -> Obj {
+    pub fn result(mut self) -> Obj {
+        self.clean();
         let parent_of: HashMap<String, Option<String>> = self
             .folders
             .iter()
@@ -214,6 +280,7 @@ impl TreeBuilder {
             json!({ "total": self.total, "imported": self.imported, "byType": self.by_type, "skipped": self.skipped }),
         );
         out.insert("secrets".into(), Value::Object(self.secrets));
+        out.insert("warnings".into(), json!(self.notes.iter().filter(|n| *n != "protected").collect::<Vec<_>>()));
         out.insert("notes".into(), json!(self.notes));
         out
     }
@@ -239,7 +306,13 @@ mod tests {
         assert_eq!(decode_text(&[0xfe, 0xff, 0, b'a']), "a");
         assert_eq!(decode_text("zażółć".as_bytes()), "zażółć");
         assert_eq!(decode_text(&[0xef, 0xbb, 0xbf, b'x']), "x");
-        assert_eq!(decode_text(&[b'a', 0x80, 0xe9]), "a€é");
+        assert_eq!(decode_text(&[b'a', 0x80]), "a€");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_a_code_page() {
+        assert_eq!(decode_codepage(&[0xa3, 0xf3, b'd', 0x9f], 1250).unwrap(), "Łódź");
     }
 
     #[test]

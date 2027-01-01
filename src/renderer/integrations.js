@@ -22,8 +22,9 @@
 
   // Merge imported folders + sessions under fresh ids. Folders with the same
   // name and parent are reused and sessions already present (same folder,
-  // name, protocol, host and port) are skipped, so importing a file twice does
-  // not duplicate anything. Returns { idMap, added, skipped }.
+  // name, protocol, host, port and username) are skipped, so importing a file
+  // twice does not duplicate anything. Returns { idMap, added, skipped, present }
+  // (present: the ids of the sessions that were there).
   function mergeIntoTree(folders, sessions) {
     const folderMap = {};
     const byId = new Map((folders || []).map((f) => [f.id, f]));
@@ -39,36 +40,57 @@
     for (const f of folders || []) resolve(f.id);
     const idMap = {};
     let skipped = 0;
+    const present = new Set();
     const incoming = [];
     for (const s of sessions || []) {
       const folderId = resolve(s.folderId);
       const dup = App.tree.sessions.find((x) => (x.folderId || null) === folderId && sameText(x.name, s.name) && x.protocol === s.protocol
-        && sameText(x.host, s.host) && Number(x.port || 0) === Number(s.port || 0) && sameText(x.serialPath, s.serialPath));
-      if (dup) { idMap[s.id] = dup.id; skipped++; continue; }
+        && sameText(x.host, s.host) && Number(x.port || 0) === Number(s.port || 0) && sameText(x.serialPath, s.serialPath) && sameText(x.username, s.username));
+      if (dup) { idMap[s.id] = dup.id; present.add(dup.id); skipped++; continue; }
       idMap[s.id] = uid();
-      incoming.push({ ...s, id: idMap[s.id], folderId });
+      const plain = !s.highlight || s.highlight === 'auto'; // nothing special about it: the user's default
+      incoming.push({ ...s, id: idMap[s.id], folderId, highlight: plain ? App.settings.highlight.defaultProfile : s.highlight });
     }
     for (const s of incoming) {
       s.jumpId = s.jumpId ? idMap[s.jumpId] || null : null;
       App.tree.sessions.push(s);
     }
-    return { idMap, added: incoming.length, skipped };
+    return { idMap, added: incoming.length, skipped, present };
   }
 
-  async function storeSecrets(secrets, idMap) {
+  // Sessions that were there already keep what is saved for them; another
+  // password in the file replaces it only when the user says so.
+  async function storeSecrets(secrets, idMap, present = new Set()) {
     const entries = Object.entries(secrets || {});
     if (!entries.length) return 0;
     if (!App.vault.unlocked) { toast('The vault is locked - imported passwords were not saved', 'error', 5000); return 0; }
     let n = 0;
+    const failed = [];
+    const differ = [];
+    const put = async (id, secret) => {
+      try { await vytty.vault.set(id, secret); n++; } catch (e) { failed.push(e.message); }
+    };
     for (const [oldId, secret] of entries) {
       const id = idMap[oldId];
       if (!id) continue;
-      try {
-        const cur = await vytty.vault.get(id);
-        await vytty.vault.set(id, { ...cur, ...secret });
-        n++;
-      } catch { /* ignore */ }
+      let cur = {};
+      try { cur = await vytty.vault.get(id); } catch (e) { failed.push(e.message); continue; }
+      const now = Object.entries(secret).filter(([, v]) => v);
+      const fill = now.filter(([k]) => !cur[k]);
+      const other = now.filter(([k, v]) => cur[k] && cur[k] !== v);
+      if (!present.has(id)) await put(id, { ...cur, ...Object.fromEntries(now) });
+      else {
+        if (fill.length) await put(id, { ...cur, ...Object.fromEntries(fill) });
+        if (other.length) differ.push([id, { ...cur, ...Object.fromEntries(now) }]);
+      }
     }
+    if (differ.length) {
+      const names = differ.slice(0, 10).map(([id]) => (App.session(id) || {}).name).join('\n') + (differ.length > 10 ? '\n…' : '');
+      if (await confirmBox('Other passwords in the file', `${App.count(differ.length, 'session has', 'sessions have')} another password in Vytty than in the file:\n\n${names}`, { okLabel: 'Use the ones in the file', cancelLabel: 'Keep mine', danger: true })) {
+        for (const [id, secret] of differ) await put(id, secret);
+      }
+    }
+    if (failed.length) toast(`${App.count(failed.length, 'password')} not saved: ${failed[0]}`, 'error', 0);
     await App.refreshVault();
     return n;
   }
@@ -93,6 +115,7 @@
       return;
     }
     if (!data) return;
+    Object.assign(data, VyttyClean.tree(data, uid));
     if (format === 'mremoteng' && data.protected && !opts.password) {
       const r = await inputBox('mRemoteNG master password', 'This file is protected. Enter its master password to import the passwords too, or cancel to import without passwords.', { password: true, okLabel: 'Import with passwords' });
       if (r && r.value) return importFrom(format, { file: data.file, password: r.value });
@@ -131,9 +154,9 @@
     if (applySettings && applySettings.checked) await importSettings(settingsPatch, data.label);
     if (useAgent && useAgent.checked) for (const s of data.sessions) if (s.protocol === 'ssh') s.useAgent = true;
     if (!data.sessions.length) return;
-    const { idMap, added, skipped: dups } = mergeIntoTree(data.folders, data.sessions);
+    const { idMap, added, skipped: dups, present } = mergeIntoTree(data.folders, data.sessions);
     await App.saveTree();
-    const pw = await storeSecrets(data.secrets, idMap);
+    const pw = await storeSecrets(data.secrets, idMap, present);
     toast(`Imported ${added} session${added === 1 ? '' : 's'} from ${data.label}${dups ? ` (${dups} already present)` : ''}${pw ? `, ${pw} password${pw === 1 ? '' : 's'}` : ''}`, 'ok', 4500);
     const newIds = new Set(Object.values(idMap));
     const users = new Set(data.sessions.filter((s) => !(data.secrets || {})[s.id]).map((s) => s.username).filter(Boolean));
@@ -167,36 +190,38 @@
     if (!nb.url) { toast('Set the NetBox URL first (Settings → Integrations)', 'error'); return null; }
     let res;
     try { res = await vytty.netbox.fetch(netboxOpts(nb)); } catch (e) { toast(`NetBox: ${e.message}`, 'error', 7000); return null; }
-    const bySource = new Map(App.tree.sessions.filter((s) => s.source && s.source.type === 'netbox').map((s) => [s.source.id, s]));
+    const bySource = new Map(); // NetBox id -> its sessions (copies made by an older Vytty share one)
+    for (const s of App.tree.sessions) if (s.source && s.source.type === 'netbox') bySource.set(s.source.id, [...(bySource.get(s.source.id) || []), s]);
     let added = 0;
     let updated = 0;
-    const seen = new Set();
+    const seen = new Set(res.skippedIds || []);
     for (const it of res.items) {
       seen.add(it.sourceId);
       const folderId = ensureFolderPath(it.folder);
-      const ex = bySource.get(it.sourceId);
-      if (ex) {
+      const known = bySource.get(it.sourceId) || [];
+      for (const ex of known) {
         const notesUntouched = (ex.notes || '') === (ex.source.notes || '');
         const changed = ex.name !== it.name || ex.host !== it.host || ex.folderId !== folderId || (notesUntouched && ex.notes !== it.notes);
         Object.assign(ex, { name: it.name, host: it.host, folderId });
         if (notesUntouched) ex.notes = it.notes;
         ex.source = { type: 'netbox', id: it.sourceId, url: it.url, notes: it.notes };
         if (changed) updated++;
-      } else {
+      }
+      if (!known.length) {
         App.tree.sessions.push({
           id: uid(), name: it.name, protocol: nb.protocol === 'telnet' ? 'telnet' : 'ssh', host: it.host, port: nb.protocol === 'telnet' ? 23 : 22,
-          username: nb.username || '', folderId, highlight: it.highlight, logging: true, color: '', notes: it.notes,
+          username: nb.username || '', folderId, highlight: it.highlight && it.highlight !== 'auto' ? it.highlight : App.settings.highlight.defaultProfile, logging: true, color: '', notes: it.notes,
           ...(nb.protocol === 'telnet' ? { autoLogin: true } : {}),
           source: { type: 'netbox', id: it.sourceId, url: it.url, notes: it.notes },
         });
         added++;
       }
     }
-    const missing = [...bySource.values()].filter((s) => !seen.has(s.source.id));
+    const missing = [...bySource.values()].flat().filter((s) => !seen.has(s.source.id));
     nb.lastSync = new Date().toISOString();
     await App.saveTree();
     await App.saveSettings();
-    toast(`NetBox: ${res.devices} device${res.devices === 1 ? '' : 's'}${res.vms ? `, ${res.vms} VMs` : ''} - ${added} added, ${updated} updated${res.skipped ? `, ${res.skipped} without an address` : ''}`, 'ok', 6000);
+    toast(`NetBox: ${res.devices} device${res.devices === 1 ? '' : 's'}${res.vms ? `, ${App.count(res.vms, 'VM')}` : ''} - ${added} added, ${updated} updated${res.skipped ? `, ${res.skipped} without an address` : ''}`, 'ok', 6000);
     if (missing.length && await confirmBox('Sessions no longer in NetBox', `${missing.length} session${missing.length === 1 ? ' was' : 's were'} created from NetBox objects that the sync did not return any more (deleted, or outside the filter):\n\n${missing.slice(0, 12).map((s) => s.name).join('\n')}${missing.length > 12 ? '\n…' : ''}\n\nDelete ${missing.length === 1 ? 'it' : 'them'}?`, { okLabel: `Delete ${missing.length}`, danger: true, cancelLabel: 'Keep' })) {
       const ids = new Set(missing.map((s) => s.id));
       App.tree.sessions = App.tree.sessions.filter((s) => !ids.has(s.id));
@@ -207,18 +232,41 @@
   }
 
   // ------------------------------------------------- ssh:// telnet:// links
-  function openUrls(list) {
+  // Any web page can hold such a link. A server that is not saved gets no saved
+  // password on its own, only when the user says so for this very server.
+  async function openUrls(list) {
     for (const spec of list || []) {
       const port = Number(spec.port);
       const saved = App.tree.sessions.find((s) => s.protocol === spec.protocol && sameText(s.host, spec.host)
         && Number(s.port || (s.protocol === 'ssh' ? 22 : 23)) === port && (!spec.username || sameText(s.username, spec.username)));
-      App.emit('open-session', saved || { id: null, highlight: 'auto', logging: true, autoLogin: true, ...spec });
+      if (saved) { App.emit('open-session', saved); continue; }
+      const session = { logging: true, ...spec, id: null, credentialId: 'none', autoLogin: false };
+      const cred = App.credentialFor({ ...spec, credentialId: '' });
+      if (cred) {
+        const r = await modal({
+          title: 'Open a link',
+          width: 460,
+          guard: true,
+          body: [
+            el('p', { text: `A link opens a server that is not saved:` }),
+            el('p', el('b', { text: `${spec.protocol}://${spec.username}@${spec.host}:${port}` })),
+            el('p', { text: `Send it the password of the credential "${cred.name || cred.username}"?${spec.protocol === 'telnet' ? ' Telnet sends it unencrypted.' : ''}` }),
+          ],
+          buttons: [{ label: 'Cancel', value: null }, { label: 'Send the password', value: 'use' }, { label: 'Connect without it', value: 'plain', primary: true }],
+        });
+        if (!r) continue;
+        if (r === 'use') Object.assign(session, { credentialId: cred.id, autoLogin: true });
+      }
+      App.emit('open-session', session);
     }
   }
-  vytty.onOpenUrl(openUrls);
+  // Links of the first start wait until the vault question is answered.
+  let early = [];
+  App.on('booted', () => { const list = early; early = null; openUrls(list); });
+  vytty.onOpenUrl((list) => { if (early) early.push(...(list || [])); else openUrls(list); });
 
   // ---------------------------------------------------- external tools
-  const HOST_OK = /^[A-Za-z0-9._:-]+$/;
+  const HOST_OK = /^[A-Za-z0-9_.:][A-Za-z0-9._:%-]*$/;
   function runInTab(name, win, unix, host) {
     if (!HOST_OK.test(host || '')) { toast('Not a valid host name', 'error'); return; }
     const isWin = App.info.platform === 'win32';

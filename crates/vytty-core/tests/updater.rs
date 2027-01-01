@@ -232,6 +232,72 @@ fn cleanup_after_electron_folder_update_keeps_everything_else() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Another Electron program in the same folder is none of our business.
+#[test]
+fn cleanup_leaves_other_programs_alone() {
+    let dir = tmp();
+    let exe = dir.join("Vytty.exe");
+    std::fs::write(&exe, b"rust").unwrap();
+    std::fs::create_dir_all(dir.join("resources")).unwrap();
+    std::fs::write(dir.join("resources/app.asar"), br#"{"name": "other-app"}"#).unwrap();
+    std::fs::write(dir.join("ffmpeg.dll"), b"x").unwrap();
+    let paths = Paths::new(dir.join("Data"));
+    paths.ensure_dirs().unwrap();
+    let after_update = || {
+        std::fs::write(dir.join(".vytty-cleanup"), b"0.20.0").unwrap();
+        vytty_core::util::write_json(&paths.update_state, &json!({ "mode": "folder", "from": "x", "version": "0.20.0", "from_version": "0.19.1" })).unwrap();
+        Updater::new(launch_windows(&exe), paths.clone(), "0.20.0").cleanup();
+    };
+    after_update();
+    assert!(dir.join("resources/app.asar").exists() && dir.join("ffmpeg.dll").exists());
+    assert!(!dir.join(".vytty-cleanup").exists());
+    // The files of an old Vytty go, whatever the state says.
+    std::fs::write(dir.join("resources/app.asar"), br#"... {"name": "vytty", "version": "0.9.0"} ..."#).unwrap();
+    after_update();
+    assert!(!dir.join("resources").exists() && !dir.join("ffmpeg.dll").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A connection that dies in the middle can still be cancelled, and tried again.
+#[tokio::test]
+async fn cancel_ends_a_download_that_hangs() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tmp();
+    let exe = dir.join("Vytty-0.10.0-portable.exe");
+    std::fs::write(&exe, b"old").unwrap();
+    let paths = Paths::new(dir.join("data"));
+    paths.ensure_dirs().unwrap();
+    let (sk, pk) = keypair();
+    let rel = release("Vytty-0.11.0-portable.exe", b"new", &sk, false).await;
+    // Answers the headers and then nothing.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = silent.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc").await;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let up = Arc::new(Updater::new(launch_windows(&exe), paths, "0.10.0").with_endpoints(&format!("{}/api", rel.base), &rel.base, vec![pk]));
+    up.check().await.unwrap();
+    up.point_asset_at(&format!("http://{at}/x"));
+    let u2 = up.clone();
+    let running = tokio::spawn(async move { u2.download(|_, _, _| {}).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    up.cancel();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(2), running).await.expect("returns at once").unwrap();
+    assert_eq!(r.unwrap_err().to_string(), "Download cancelled");
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".download")));
+    up.check().await.unwrap();
+    up.download(|_, _, _| {}).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    drop(rel.routes);
+}
+
 #[tokio::test]
 async fn msi_install_gets_the_package_and_hands_it_to_msiexec() {
     let dir = tmp();
@@ -259,7 +325,9 @@ async fn msi_install_gets_the_package_and_hands_it_to_msiexec() {
     assert_eq!(info["asset"]["name"], json!("Vytty-0.11.0.msi"));
     assert_eq!(info["canInstall"], json!(true), "{info}");
     up.download(|_, _, _| {}).await.unwrap();
-    let package = staging.join("Vytty-0.11.0.msi");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&staging).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(folders.len(), 1);
+    let package = folders[0].join("Vytty-0.11.0.msi");
     assert_eq!(std::fs::read(&package).unwrap(), body);
     assert_eq!(std::fs::read(&exe).unwrap(), b"installed", "the program is left to msiexec");
     assert_eq!(std::fs::read_dir(exe.parent().unwrap()).unwrap().count(), 1, "nothing is written next to the program");

@@ -1,5 +1,75 @@
 # Changelog
 
+## 0.20.0 - 2027-01-01
+
+**The window no longer freezes, and can always be closed**
+- Fast clicking could leave a grey or black window that did not react and could only be ended in the Task Manager.
+  Several causes are fixed: two panes of a split view taking the focus from each other for ever, a covered window
+  left behind by dialogs that opened and closed at the same moment, two file dialogs at once, a dropped file or link
+  replacing the interface, and an event channel that fell silent after one lost message.
+- The close button works even when the interface does not: Vytty notices within 2 seconds and closes, or asks with a
+  system dialog when sessions are connected. Closing a second time asks with a system dialog as well.
+- When the process that draws the window crashes, the page is loaded again. When the interface does not answer or does
+  not start, Vytty says so.
+- Double clicks press a button once, and questions that appear by themselves (host key, password) ignore clicks and
+  Enter for half a second, so what you were typing does not answer them.
+
+**Sessions**
+- The tree stays quick with thousands of sessions, sorts `web-2` before `web-10`, and works with the keyboard: arrow
+  keys, Enter, Space, Delete.
+- The editor writes only what you changed, stays open when saving fails, and shows the listen address of a forward.
+- Questions before deleting name the sessions that use the deleted one as their jump host.
+- Quick connect accepts `user@domain@host` and IPv6 addresses without brackets.
+- What cannot be saved (a full disk, a locked file) is said and tried again, also before quitting.
+- A damaged `sessions.json` or `vault.json` is no longer taken for an empty one: it is kept under another name, the
+  copy from the last start takes its place, and Vytty says so. Opening many sessions at once no longer loses changes.
+- A password is saved in the vault when the server has accepted it, not before. **Add passwords in bulk** shows which
+  session gets one before it saves, and takes passwords with commas and spaces as they are.
+
+**Terminal**
+- Highlighting keeps the program's own colors, is faster on very long lines, and tries out your own rules first: a
+  pattern that would block the window is marked and not used.
+- The size of the text and the zoom are separate now, so Ctrl+0 returns to your size. Duplicating a tab keeps a
+  serial, quick-connect or local tab what it was. Links that programs print open with Ctrl+click.
+- On Windows the terminal treats local shells the way that Windows version needs, so text is not lost when resizing.
+
+**SFTP and folder sync**
+- A file that exists is replaced only after a question: skip, keep both, replace, also for all. An upload that is
+  interrupted leaves no half file on the server.
+- A download goes on after a file that fails and lists what was left out. Transfers can be stopped.
+- Folder sync never deletes what it could not read or was told to skip, asks before it deletes a large part of the
+  files, and keeps local files it did not download. When you cancel its login it waits instead of asking again.
+
+**Imports**
+- **OpenSSH config** is read the way `ssh` reads it: every name on a `Host` line, patterns, settings before the first
+  `Host`, `ProxyJump` with user, port and several hops. What is left out is listed.
+- **MobaXterm**: SFTP and serial sessions with their real settings, chains of gateways, special characters, files
+  saved as UTF-8 or UTF-16, single `.moba` files.
+- **PuTTY / KiTTY**: names with brackets and national characters, port forwards, the remote command.
+- **CSV**: quotes inside a field, the code page of Windows, protocols by whole words. **mRemoteNG**: SSH tunnels.
+- Importing again asks before it replaces a password that is different in the vault. The export password is checked
+  before anything is imported.
+
+**Data folder**
+- Moving it to another drive compares the copies before the old folder is deleted, never replaces newer files, and
+  names the files that could not be deleted.
+- When the folder is on a drive or a share that is not connected, Vytty says so and keeps your choice.
+- Settings → About → Change… can also switch to a folder that already holds Vytty's data.
+- The web view's caches moved out of the data folder (Windows: `%LOCALAPPDATA%\Vytty\WebView`).
+
+**Settings and accessibility**
+- Number fields count when they are complete, and show the value in use. "Default profile for new sessions", auto-login
+  for Telnet and serial, the NetBox token and its filter for virtual machines now do what they say.
+- Menus, lists, theme cards and the status bar work with the keyboard; messages and form errors are read by screen
+  readers. Texts and buttons have enough contrast in every theme.
+- **NetBox**: a sync has a time limit, never works with part of the list, and updates all copies of a session.
+
+**Safety**
+- Many checks were tightened: names and texts that come from files or servers, the vault, updates and the release
+  process. Update when you can.
+- The vault and the records of folder sync, once saved by this version, cannot be read by older versions.
+- Rust libraries updated; known vulnerabilities in dependencies are checked every week.
+
 ## 0.19.1 - 2026-12-29
 
 **Move settings between copies of Vytty** (#14)

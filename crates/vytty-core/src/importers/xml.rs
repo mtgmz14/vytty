@@ -30,6 +30,10 @@ pub fn local_name(n: &str) -> &str {
     n.rsplit(':').next().unwrap_or(n)
 }
 
+/// Elements inside elements. Deeper ones are put next to the last level: trees
+/// are walked with recursion.
+const MAX_DEPTH: usize = 200;
+
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);").unwrap());
 static ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"([^\s=/]+)\s*=\s*("([^"]*)"|'([^']*)')"#).unwrap());
 static TAG_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([^\s/>]+)([\s\S]*)$").unwrap());
@@ -133,6 +137,9 @@ pub fn parse_xml(text: &str) -> Node {
             let inner = if self_closing { &body[..body.len() - 1] } else { body };
             if let Some(c) = TAG_NAME.captures(inner.trim()) {
                 let node = Node { name: c[1].to_string(), attrs: parse_attrs(c.get(2).map(|m| m.as_str()).unwrap_or("")), ..Default::default() };
+                if stack.len() > MAX_DEPTH {
+                    close_to(&mut stack, MAX_DEPTH);
+                }
                 if self_closing {
                     stack.last_mut().unwrap().children.push(node);
                 } else {
@@ -159,6 +166,17 @@ mod tests {
         assert_eq!(a.children[0].text, "t<1AB");
         assert_eq!(a.children[1].text, "<raw>");
         assert_eq!(a.children[2].name, "d");
+    }
+
+    #[test]
+    fn very_deep_files_do_not_overflow_the_stack() {
+        let doc = parse_xml(&"<a>".repeat(200_000));
+        let (mut n, mut depth) = (&doc, 0);
+        while let Some(c) = n.children.first() {
+            n = c;
+            depth += 1;
+        }
+        assert!((100..=MAX_DEPTH).contains(&depth), "{depth}");
     }
 
     #[test]

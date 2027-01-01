@@ -21,6 +21,13 @@
     if (ja !== jb) throw new Error(`${msg || 'not equal'}: ${ja} !== ${jb}`);
   };
   const ok = (v, msg) => { if (!v) throw new Error(msg || 'assertion failed'); };
+  // The main button of the dialog on top. A dialog that came by itself ignores
+  // clicks for a moment, so this waits like a person does.
+  const press = async () => {
+    const box = [...document.querySelectorAll('.modal')].pop();
+    await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+    box.querySelector('.modal-footer .btn.primary').click();
+  };
   const termHas = (text) => {
     const b = App.active && App.active.term && App.active.term.buffer.active;
     if (!b) return false;
@@ -107,10 +114,14 @@
     if (E.platform === 'win32') {
       // "Remember on this computer" (ticked by default): DPAPI keeps the key.
       await until(() => App.vault.remembered, 'the remembered master password');
+      // It opens the vault at the next start (tested in vault.rs), not one the
+      // user locked: that needs the password.
       await vytty.vault.lock();
-      await vytty.vault.unlockRemembered();
+      const refused = await vytty.vault.unlockRemembered().then(() => '', (e) => e.message);
+      ok(/was locked/.test(refused), `a locked vault stays locked (${refused})`);
+      await vytty.vault.unlock('master-pw-1');
       await App.refreshVault();
-      ok(App.vault.unlocked && App.vault.remembered, 'unlocked with the remembered key');
+      ok(App.vault.unlocked && App.vault.remembered, 'unlocked with the password, still remembered');
     }
 
     step = 'sessions';
@@ -143,10 +154,15 @@
     await until(() => document.querySelector('.modal') && /host key/i.test(document.querySelector('.modal h2').textContent), 'the host key dialog');
     checkAlignment('host key dialog');
     await shot('02-hostkey');
-    document.querySelector('.modal .btn.primary').click();
+    await press();
     await until(() => document.querySelector('.modal input[type=password]'), 'the password dialog');
-    document.querySelector('.modal input[type=password]').value = 'e2e-pass';
+    // Clicks and Enter meant for what was there before do not answer it.
     document.querySelector('.modal .btn.primary').click();
+    document.querySelector('.modal input[type=password]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await wait(50);
+    ok(document.querySelector('.modal input[type=password]'), 'the password dialog waits a moment');
+    document.querySelector('.modal input[type=password]').value = 'e2e-pass';
+    await press();
     await until(() => App.active && App.active.state === 'connected', 'the SSH connection');
     await until(() => termHas('E2E-SW1#'), 'the device prompt');
     // Auto: the device prompt adds the network rules; the local shell stays general.
@@ -255,26 +271,70 @@
       t.term.clearSelection();
     }
 
+    step = 'upload over a file';
+    {
+      const t = App.active;
+      const up = () => vytty.sftp.op(t.connId, 'uploadPaths', { locals: [E.upload], remoteDir: '/out' });
+      const answer = async (label) => {
+        await until(() => document.querySelector('.modal h2') && /on the server already/.test(document.querySelector('.modal h2').textContent), 'the question about the file');
+        const box = document.querySelector('.modal');
+        ok(box.textContent.includes('/out/a.txt'), 'it names the file');
+        await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+        [...box.querySelectorAll('.modal-footer .btn')].find((b) => b.textContent === label).click();
+      };
+      let r = up();
+      await until(() => document.querySelector('.modal'), 'the question');
+      await wait(200);
+      await shot('04-replace');
+      await answer('Cancel');
+      eq(await r.then(() => 'sent', (e) => e.message), 'Cancelled', 'cancelled');
+      r = up();
+      await answer('Keep both');
+      eq((await r).files, 1, 'kept both');
+      r = up();
+      await answer('Skip');
+      eq([(r = await r).files, r.kept], [0, 1], 'skipped');
+      r = up();
+      await answer('Replace');
+      eq((await r).files, 1, 'replaced');
+    }
     step = 'folder sync';
     App.emit('show-panel', 'sync');
     await wait(150);
     checkAlignment('sync panel (empty)');
-    App.Sync.add({ sessionId: 's-ssh', remote: '~/claude-out' });
+    App.Sync.add({ sessionId: 's-ssh', remote: '/out' });
     await until(() => document.querySelector('.modal select') && document.querySelectorAll('.modal input[type=text]').length === 3, 'the sync dialog');
     const [, localDir] = document.querySelectorAll('.modal input[type=text]');
-    localDir.value = E.platform === 'win32' ? 'C:\\vytty-e2e-sync' : '/tmp/vytty-e2e-sync';
+    localDir.value = E.sync;
     await wait(400);
     checkAlignment('sync dialog');
     await shot('07-sync-dialog');
     document.querySelector('.modal .btn.primary').click();
     await until(() => document.querySelector('#panel-sync .sync-row'), 'the sync row');
-    // The test server has no SFTP: the background connection logs in with the
-    // saved password and then reports the error (and retries).
-    await until(() => /retrying/.test(document.querySelector('#panel-sync .sync-row .state').textContent), 'the sync state', 15000);
+    // The background connection logs in with the saved password.
+    const syncState = () => document.querySelector('#panel-sync .sync-row .state').textContent;
+    await until(() => /Up to date.*2 files copied/.test(syncState()), 'the synced files', 15000);
     eq(App.settings.folderSync.length, 1, 'sync job saved');
     await wait(100);
     checkAlignment('sync panel');
     await shot('08-sync-panel');
+    // Without the password it asks; when that is cancelled it waits for the user.
+    const saved = await vytty.vault.get('s-ssh');
+    await vytty.vault.set('s-ssh', {});
+    const cancelLogin = async () => {
+      await until(() => document.querySelector('.modal input[type=password]'), 'the question of the sync');
+      ok(/Folder sync with e2e-switch/.test(document.querySelector('.modal').textContent), 'it says who asks');
+      const box = document.querySelector('.modal');
+      await wait(Math.max(0, (box._until || 0) - performance.now()) + 20);
+      [...box.querySelectorAll('.modal-footer .btn')].find((b) => b.textContent === 'Cancel').click();
+      await until(() => /Waiting for the login/.test(syncState()), 'the sync that waits');
+    };
+    await vytty.sync.start({ ...App.settings.folderSync[0], spec: { session: App.resolveSession(App.session('s-ssh')) } });
+    await cancelLogin();
+    await shot('08-sync-login');
+    [...document.querySelectorAll('#panel-sync .sync-ask .btn')].find((b) => b.textContent === 'Log in…').click();
+    await cancelLogin();
+    await vytty.vault.set('s-ssh', saved);
     await vytty.sync.remove(App.settings.folderSync[0].id);
     App.settings.folderSync = [];
     await App.saveSettings();
@@ -482,7 +542,8 @@
         eq([App.Split.dir, names(App.Split.panes)], ['col', names([other, shown])], 'stacked by dragging to the top');
         ok(near(l.height, area.height / 2) && near(r.top, l.bottom, 1) && near(r.width, area.width, 1), `half heights: ${l.height} + ${r.height}`);
         ok(inPane(shown) && inPane(other), 'each terminal fits in its pane (stacked)');
-        other.term.write(`\r\n${Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\r\n')}`);
+        // (Not into the local shell: the console of Windows draws its screen without it.)
+        tB.term.write(`\r\n${Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\r\n')}`);
         await wait(200);
         await shot('10-split-stacked');
         // ...into the middle: one pane again.
@@ -549,6 +610,53 @@
         App.Split.unsplit(tB);
         await wait(200);
         ok(App.active === tB && !App.Split.dir, 'back to the SSH tab alone');
+
+        // A narrower terminal and back again: the text in it is the same.
+        tA.activate();
+        await wait(300);
+        const text = () => {
+          const b = tA.term.buffer.active;
+          let out = '';
+          for (let i = 0; i < b.length; i++) out += b.getLine(i).translateToString(true);
+          return out.replace(/\s+/g, '');
+        };
+        const same = (want, msg) => {
+          const got = text();
+          let k = 0;
+          while (k < got.length && got[k] === want[k]) k++;
+          const at = (x) => JSON.stringify(x.slice(Math.max(0, k - 60), k + 100));
+          ok(got === want, `${msg}: ${got.length} characters instead of ${want.length}, at ${k} ${at(got)} instead of ${at(want)}`);
+        };
+        tA.send(E.platform === 'win32'
+          ? '1..12 | ForEach-Object { "row-$_ " + ("x" * 90) + "." }\r'
+          : 'i=1; while [ $i -le 12 ]; do echo "row-$i $(printf %090d 0 | tr 0 x)."; i=$((i+1)); done\r');
+        const rows = Array.from({ length: 12 }, (_, i) => `row-${i + 1}${'x'.repeat(90)}.`).join('');
+        await until(() => text().includes(rows), 'twelve long lines');
+        await wait(300);
+        const before = text();
+        eq(before.split('vytty-e2e-42').length, 2, 'the earlier output is there once');
+        if (E.platform === 'win32') ok(/Startedpowershell\.exe.*?in([A-Z]:\\[^>]+?)PS\1>/.test(before), `the console does not write over the first line: ${before.slice(0, 250)}`);
+        App.Split.split(tB, 'right');
+        await wait(400);
+        ok(tA.term.cols < 90, `narrow enough to wrap: ${tA.term.cols} columns`);
+        same(before, 'the text in a narrower terminal');
+        for (const ratio of [0.3, 0.7]) {
+          App.Split.setRatio(ratio);
+          await wait(600);
+          same(before, `the text with the divider at ${ratio}`);
+        }
+        App.Split.setRatio(0.5);
+        App.Split.unsplit(tA);
+        await wait(800);
+        same(before, 'the text after a split and back');
+        tB.activate();
+        await wait(150);
+
+        // A menu finds an entry by typing.
+        window.UI.contextMenu(100, 100, ['alpha', 'Lab / Core', 'Lab / Edge'].map((label) => ({ label, action: () => {} })));
+        for (const key of 'lab / e') document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+        eq(document.activeElement.textContent, 'Lab / Edge', 'typing in a menu');
+        window.UI.closeMenu();
       } finally {
         vytty.conn.resize = realResize;
       }
@@ -585,6 +693,7 @@
     eq([locInput.value, nameInput.value], [App.info.data.location, App.info.data.name], 'current data folder');
     [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'Use default').click();
     eq([locInput.value, nameInput.value], [App.info.data.defaultLocation, 'Vytty'], 'default data folder');
+    await wait(50);
     [...dlg.querySelectorAll('.modal-footer button')].find((b) => b.textContent === 'OK').click();
     await until(() => !dlg.querySelector('.notice.danger').classList.contains('hidden'), 'the refusal');
     eq(dlg.querySelector('.notice.danger').textContent, 'Set by VYTTY_DATA_DIR', 'refusal');
@@ -679,10 +788,16 @@
       submit(box);
       await until(() => document.querySelector('.modal:last-child input[type=password]'), 'export password prompt');
       box = document.querySelector('.modal:last-child');
+      box.querySelector('input[type=password]').value = 'wrong';
+      submit(box);
+      await until(() => /Wrong export password/.test(box.querySelector('.notice').textContent), 'the refused password', 20000);
+      eq(App.tree.sessions.length, count, 'nothing imported with a wrong password');
       box.querySelector('input[type=password]').value = 'export-pw';
       submit(box);
       await until(async () => (await vytty.sessions.get()).sessions.length === 2 * count, 'sessions added');
       const imported = App.tree.sessions.slice(count).find((s) => s.name === 'e2e-switch');
+      // The passwords follow the saved sessions.
+      await until(async () => (await vytty.vault.get(imported.id)).password, 'the imported password', 20000);
       eq([(await vytty.vault.get(imported.id)).password, App.settings.fontSize], ['e2e-pass', originalSize + 1], 'remapped secret, settings unchanged');
       box = await dialog(importButton);
       check(box, 'Add sessions').click();
@@ -692,6 +807,66 @@
       eq([App.active.term.options.fontSize, (await vytty.settings.get()).fontSize], [originalSize, originalSize], 'live and saved terminal preferences');
       document.querySelector('.modal')._close(null);
       await settings;
+    }
+
+    step = 'clicking faster than Vytty works';
+    {
+      // Two terminals side by side that both want the focus used to take turns
+      // for ever: the window went grey and nothing worked any more.
+      const [tA, tB] = App.tabs;
+      App.Split.split(tB, 'right');
+      await wait(200);
+      let changes = 0;
+      const off = App.on('tab-changed', () => { changes++; });
+      for (let i = 0; i < 40; i++) (i % 2 ? tA : tB).activate();
+      await wait(300);
+      const settled = changes;
+      await wait(500);
+      eq(changes, settled, 'the focus comes to rest');
+      if (typeof off === 'function') off();
+      App.Split.unsplit(tB);
+
+      // Random clicks on everything that is not a way out of the test, with
+      // menus and dialogs in all states; the same ones in every run.
+      let seed = 20;
+      const rnd = (n) => { seed = (seed * 48271) % 2147483647; return Math.floor((seed / 2147483647) * n); };
+      const skip = /close|quit|exit|delete|remove|trash|update|folder|browse|export|import|save|open|lock|vault|forget|clear|reset|default|log/i;
+      const before = { tabs: App.tabs.length, sessions: App.tree.sessions.length, settings: JSON.stringify(App.settings), tree: JSON.stringify(App.tree) };
+      let worst = 0;
+      for (let round = 0; round < 60; round++) {
+        const all = [...document.querySelectorAll('button, .tree-row, .tab, .menu-item, #terminals, .side-tab')].filter((n) => n.offsetParent !== null && !n.closest('[inert]') && !skip.test(`${n.title} ${n.textContent} ${n.id}`));
+        if (!all.length) { UI.closeMenu(); for (const m of [...document.querySelectorAll('.modal')].reverse()) m._close(null); continue; }
+        const n = all[rnd(all.length)];
+        const r = n.getBoundingClientRect();
+        const at = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+        const burst = 1 + rnd(4);
+        const t0 = performance.now();
+        for (let k = 0; k < burst; k++) {
+          for (const type of ['mousedown', 'mouseup', 'click']) n.dispatchEvent(new MouseEvent(type, { ...at, button: 0, detail: k + 1 }));
+        }
+        if (rnd(3) === 0) n.dispatchEvent(new MouseEvent('contextmenu', { ...at, button: 2 }));
+        if (rnd(4) === 0) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await wait(rnd(3) * 10);
+        const took = performance.now() - t0;
+        if (took > 400) log(`fast clicks: ${Math.round(took)} ms after ${burst} on "${(n.title || n.textContent || n.id).slice(0, 40)}"`);
+        worst = Math.max(worst, took);
+      }
+      UI.closeMenu();
+      for (let k = 0; k < 20 && document.querySelector('.modal'); k++) { for (const m of [...document.querySelectorAll('.modal')].reverse()) m._close(null); await wait(50); }
+      await wait(200);
+      ok(!document.querySelector('#overlay').classList.contains('show') && !document.querySelector('#main').inert && !document.body.classList.contains('modal-open'), 'nothing covers the window after the clicks');
+      ok(worst < 5000, `the window answered all the time (longest wait ${Math.round(worst)} ms)`);
+      for (const t of App.tabs.slice(before.tabs)) t.close(true);
+      App.settings = JSON.parse(before.settings);
+      App.tree = JSON.parse(before.tree);
+      await App.saveSettings();
+      await App.saveTree();
+      App.applyTheme();
+      tB.activate();
+      await wait(200);
+      tB.send('still-here\r');
+      await until(() => termHas('still-here'), 'a terminal that still works');
+      log(`fast clicks: longest wait ${Math.round(worst)} ms`);
     }
 
     step = 'icon alignment';

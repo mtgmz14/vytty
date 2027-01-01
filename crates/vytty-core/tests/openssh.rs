@@ -59,8 +59,9 @@ fn start_sshd(sshd: &str, extra: &str) -> Sshd {
     let cfg = format!(
         "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host_rsa\nHostKey {d}/host_ed25519\nPidFile {d}/sshd.pid\n\
 AuthorizedKeysFile {d}/authorized_keys\nUsePAM no\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-PubkeyAuthentication yes\nAllowTcpForwarding yes\nSubsystem sftp internal-sftp\nLogLevel ERROR\n{extra}\n",
-        d = dir.display()
+PubkeyAuthentication yes\nAllowTcpForwarding yes\n{sftp}LogLevel ERROR\n{extra}\n",
+        d = dir.display(),
+        sftp = if extra.contains("Subsystem") { "" } else { "Subsystem sftp internal-sftp\n" }
     );
     std::fs::File::create(dir.join("sshd_config")).unwrap().write_all(cfg.as_bytes()).unwrap();
     let child = Command::new(sshd).arg("-D").arg("-e").arg("-f").arg(dir.join("sshd_config")).spawn().unwrap();
@@ -74,6 +75,8 @@ PubkeyAuthentication yes\nAllowTcpForwarding yes\nSubsystem sftp internal-sftp\n
 
 struct Rec {
     events: Mutex<Vec<Event>>,
+    /// Answers to "this file exists", one after the other.
+    exists: Mutex<std::collections::VecDeque<Value>>,
     ui: OnceLock<Weak<Ui>>,
 }
 
@@ -81,12 +84,16 @@ fn manager() -> (Arc<Manager>, Arc<Rec>, PathBuf) {
     let dir = std::env::temp_dir().join(format!("vytty-interop-{}", vytty_core::util::uid()));
     let paths = Paths::new(dir.clone());
     paths.ensure_dirs().unwrap();
-    let rec = Arc::new(Rec { events: Mutex::new(vec![]), ui: OnceLock::new() });
+    let rec = Arc::new(Rec { events: Mutex::new(vec![]), exists: Mutex::default(), ui: OnceLock::new() });
     let r2 = rec.clone();
     let ui = Ui::new(Arc::new(move |ev: Event| {
         if let Event::Prompt { req_id, kind, .. } = &ev {
             // Host key: yes. Key passphrase: the test key's.
-            let answer = if kind == "hostkey" { json!(true) } else { json!({ "value": "key-pass", "save": false }) };
+            let answer = match kind.as_str() {
+                "hostkey" => json!(true),
+                "exists" => r2.exists.lock().unwrap().pop_front().unwrap_or(Value::Null),
+                _ => json!({ "value": "key-pass", "save": false }),
+            };
             if let Some(ui) = r2.ui.get().and_then(|w| w.upgrade()) {
                 ui.reply(*req_id, answer);
             }
@@ -104,7 +111,7 @@ fn manager() -> (Arc<Manager>, Arc<Rec>, PathBuf) {
 
 impl Rec {
     fn text(&self, id: &str) -> String {
-        self.events.lock().unwrap().iter().filter_map(|e| match e { Event::Data { id: i, data } if i == id => Some(data.clone()), _ => None }).collect()
+        self.events.lock().unwrap().iter().filter_map(|e| match e { Event::Data { id: i, data, .. } if i == id => Some(data.clone()), _ => None }).collect()
     }
     fn closed(&self, id: &str) -> Option<String> {
         self.events.lock().unwrap().iter().find_map(|e| match e { Event::Closed { id: i, reason } if i == id => Some(reason.clone()), _ => None })
@@ -218,7 +225,7 @@ async fn openssh_key_shell_sftp_and_forward() {
     let remote_dir = format!("{}/vytty-sftp-{}", home.as_str().unwrap(), std::process::id());
     mgr.sftp_op("c1", "mkdir", &json!({ "path": remote_dir })).await.unwrap();
     let n = mgr.sftp_op("c1", "uploadPaths", &json!({ "locals": [local], "remoteDir": remote_dir })).await.unwrap();
-    assert_eq!(n, json!(1));
+    assert_eq!(n, json!({ "files": 1, "skipped": [], "kept": 0 }));
     let list = mgr.sftp_op("c1", "list", &json!({ "path": remote_dir })).await.unwrap();
     assert_eq!(list[0]["name"], json!("up.bin"));
     assert_eq!(list[0]["size"], json!(payload.len()));
@@ -468,6 +475,289 @@ async fn openssh_folder_sync() {
     let tag = format!("[sync openssh (ssh {}@127.0.0.1:{}) #", user(), srv.port);
     assert!(log.lines().any(|l| l.contains(&tag) && l.contains(&format!("Authenticated as {} with public key", user()))), "{log}");
     assert!(log.lines().any(|l| l.contains(&tag) && l.contains("SFTP subsystem started")), "{log}");
+    let _ = std::fs::remove_dir_all(dir);
+    drop(srv);
+}
+
+/// Nothing is replaced without a question, whatever the server can do: with
+/// the rename that replaces, without it, and without any rename.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_sftp_asks_before_replacing() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    for denied in ["", " -P posix-rename", " -P posix-rename,rename"] {
+        let srv = start_sshd(&sshd, &format!("Subsystem sftp internal-sftp{denied}"));
+        let (mgr, rec, dir) = manager();
+        let (remote, local) = (dir.join("server"), dir.join("here"));
+        std::fs::create_dir_all(remote.join("d")).unwrap();
+        std::fs::create_dir_all(local.join("d")).unwrap();
+        let write = |p: PathBuf, t: &str| std::fs::write(p, t).unwrap();
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        write(remote.join("a.txt"), "old");
+        std::fs::set_permissions(remote.join("a.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        write(remote.join("d/x.txt"), "old x");
+        std::os::unix::fs::symlink("a.txt", remote.join("link.txt")).unwrap();
+        for (f, t) in [("a.txt", "new"), ("d/x.txt", "new x"), ("d/y.txt", "new y"), ("link.txt", "through the link")] {
+            write(local.join(f), t);
+        }
+        mgr.open("c1".into(), json!({ "session": session(srv.port, false, json!([])), "cols": 80, "rows": 24 }));
+        until("connected", || rec.status("c1").as_deref() == Some("connected") || rec.closed("c1").is_some()).await;
+        let asked = || rec.events.lock().unwrap().iter().filter(|e| matches!(e, Event::Prompt { kind, .. } if kind == "exists")).count();
+        let answer = |a: Value| rec.exists.lock().unwrap().push_back(a);
+        let up = |names: &[&str]| {
+            let args = json!({ "locals": names.iter().map(|n| local.join(n)).collect::<Vec<_>>(), "remoteDir": remote });
+            let mgr = mgr.clone();
+            async move { mgr.sftp_op("c1", "uploadPaths", &args).await }
+        };
+
+        // No answer: nothing is sent.
+        assert_eq!(up(&["a.txt"]).await.unwrap_err().to_string(), "Cancelled");
+        answer(json!({ "choice": "skip" }));
+        let r = up(&["a.txt"]).await.unwrap();
+        assert_eq!((&r["files"], &r["kept"]), (&json!(0), &json!(1)), "{r}");
+        assert_eq!(read(remote.join("a.txt")), "old");
+        answer(json!({ "choice": "both" }));
+        up(&["a.txt"]).await.unwrap();
+        assert_eq!((read(remote.join("a.txt")), read(remote.join("a (1).txt"))), ("old".into(), "new".into()));
+
+        // For all of them: asked once, new files are not asked about.
+        let before = asked();
+        answer(json!({ "choice": "replace", "all": true }));
+        let r = up(&["a.txt", "d"]).await.unwrap();
+        assert_eq!((&r["files"], asked() - before), (&json!(3), 1), "{denied}: {r}");
+        assert_eq!((read(remote.join("a.txt")), read(remote.join("d/x.txt")), read(remote.join("d/y.txt"))), ("new".into(), "new x".into(), "new y".into()));
+        assert_eq!(std::fs::metadata(remote.join("a.txt")).unwrap().permissions().mode() & 0o777, 0o640, "{denied}: the mode stays");
+        answer(json!({ "choice": "replace" }));
+        up(&["link.txt"]).await.unwrap();
+        assert!(std::fs::symlink_metadata(remote.join("link.txt")).unwrap().file_type().is_symlink());
+        assert_eq!(read(remote.join("a.txt")), "through the link");
+
+        // A folder that takes no new files, but the file in it can be written.
+        std::fs::set_permissions(remote.join("d"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        write(local.join("d/x.txt"), "in place");
+        answer(json!({ "choice": "replace" }));
+        let args = json!({ "locals": [local.join("d/x.txt")], "remoteDir": remote.join("d") });
+        mgr.sftp_op("c1", "uploadPaths", &args).await.unwrap();
+        assert_eq!(read(remote.join("d/x.txt")), "in place");
+        std::fs::set_permissions(remote.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The same on the way here.
+        let args_down = json!({ "items": [{ "path": remote.join("a.txt"), "isDir": false }], "localDir": local });
+        answer(json!({ "choice": "skip" }));
+        assert_eq!(mgr.sftp_op("c1", "downloadPaths", &args_down).await.unwrap()["kept"], json!(1));
+        assert_eq!(read(local.join("a.txt")), "new");
+        answer(json!({ "choice": "both" }));
+        mgr.sftp_op("c1", "downloadPaths", &args_down).await.unwrap();
+        assert_eq!((read(local.join("a.txt")), read(local.join("a (1).txt"))), ("new".into(), "through the link".into()));
+
+        // An empty file of a drag to the desktop is filled without a question.
+        write(local.join("a.txt"), "");
+        let mut args = args_down.clone();
+        args["placeholders"] = json!(true);
+        assert_eq!(mgr.sftp_op("c1", "downloadPaths", &args).await.unwrap()["files"], json!(1));
+        assert_eq!(read(local.join("a.txt")), "through the link");
+
+        let left: Vec<_> = std::fs::read_dir(&remote).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.contains(".vytty-part")).collect();
+        assert!(left.is_empty(), "{denied}: {left:?}");
+        mgr.close("c1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Folders with everything a server may have in them: nothing leaves the
+/// chosen folder, nothing is lost without a word, and the rest still arrives.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_sftp_difficult_folders() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, dir) = manager();
+    let remote = dir.join("server");
+    std::fs::create_dir_all(remote.join("tree/sub")).unwrap();
+    let raw = std::ffi::OsStr::from_bytes(b"za\xbf\xf3\xb3\xe6.txt");
+    std::fs::write(remote.join("tree").join(raw), "latin 2").unwrap();
+    std::fs::write(remote.join("tree/sub/ok.txt"), "ok").unwrap();
+    std::fs::write(remote.join("tree/zz last.txt"), "last").unwrap();
+    std::os::unix::fs::symlink(remote.join("tree"), remote.join("tree/loop")).unwrap();
+    std::os::unix::fs::symlink("nowhere", remote.join("tree/broken")).unwrap();
+    std::os::unix::fs::symlink("sub/ok.txt", remote.join("tree/link.txt")).unwrap();
+    assert!(Command::new("mkfifo").arg(remote.join("tree/pipe")).status().unwrap().success());
+    mgr.open("c1".into(), json!({ "session": session(srv.port, false, json!([])), "cols": 80, "rows": 24 }));
+    until("connected", || rec.status("c1").as_deref() == Some("connected") || rec.closed("c1").is_some()).await;
+
+    let list = mgr.sftp_op("c1", "list", &json!({ "path": remote.join("tree") })).await.unwrap();
+    let name = list.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).find(|n| n.starts_with("za")).unwrap().to_string();
+    assert_eq!(vytty_core::names::to_bytes(&name), raw.as_bytes());
+
+    let back = dir.join("back");
+    let r = mgr.sftp_op("c1", "downloadPaths", &json!({ "items": [{ "path": remote.join("tree"), "isDir": true }], "localDir": back })).await.unwrap();
+    eprintln!("{r:#}");
+    assert_eq!(r["files"], json!(4));
+    let skipped: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert!(skipped[0].contains("tree/broken: No such file") && skipped[1].contains("tree/loop: a link to a folder") && skipped[2].contains("tree/pipe: not a regular file"), "{skipped:?}");
+    assert_eq!(std::fs::read_to_string(back.join("tree/za____.txt")).unwrap(), "latin 2");
+    assert_eq!(std::fs::read_to_string(back.join("tree/link.txt")).unwrap(), "ok");
+    assert_eq!(std::fs::read_to_string(back.join("tree/zz last.txt")).unwrap(), "last");
+
+    // The name in its own bytes: it can be renamed.
+    let of = |n: &str| format!("{}/{n}", remote.join("tree").display());
+    mgr.sftp_op("c1", "rename", &json!({ "from": of(&name), "to": of("now utf-8.txt") })).await.unwrap();
+    assert!(remote.join("tree/now utf-8.txt").exists());
+
+    // A device never ends and a pipe never answers: neither is opened for a drag.
+    let t = Instant::now();
+    assert!(mgr.prepare_drag("c1", &[json!({ "path": "/dev/zero", "isDir": false })]).await.unwrap_err().to_string().contains("not a regular file"));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    let big = remote.join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(65 << 20).unwrap();
+    assert!(mgr.prepare_drag("c1", &[json!({ "path": big, "isDir": false })]).await.unwrap_err().to_string().contains("Too large"));
+
+    // A transfer can be stopped, and leaves nothing half done.
+    std::fs::File::create(&big).unwrap().set_len(20 << 30).unwrap();
+    let (m2, b2, args) = (mgr.clone(), back.clone(), json!({ "items": [{ "path": big, "isDir": false }], "localDir": back }));
+    let running = tokio::spawn(async move { m2.sftp_op("c1", "downloadPaths", &args).await });
+    until("the download", || b2.join("big.bin.vytty-part").metadata().is_ok_and(|m| m.len() > 0)).await;
+    mgr.sftp_op("c1", "cancel", &json!({})).await.unwrap();
+    assert_eq!(running.await.unwrap().unwrap_err().to_string(), "Cancelled");
+    assert!(!back.join("big.bin").exists() && !back.join("big.bin.vytty-part").exists());
+
+    // What cannot be deleted is named, with what is gone already.
+    let _ = std::fs::remove_file(&big);
+    let e = mgr.sftp_op("c1", "remove", &json!({ "items": [{ "path": remote.join("tree/sub/ok.txt"), "isDir": false }, { "path": remote.join("tree/none.txt"), "isDir": false }] })).await.unwrap_err().to_string();
+    assert!(e.contains("tree/none.txt: No such file") && e.contains("1 file was already deleted"), "{e}");
+    mgr.sftp_op("c1", "remove", &json!({ "items": [{ "path": remote.join("tree"), "isDir": true }] })).await.unwrap();
+    assert!(!remote.join("tree").exists());
+    mgr.close("c1");
+    let _ = std::fs::remove_dir_all(dir);
+    drop(srv);
+}
+
+/// The SFTP process on the server ends: the next operation starts another one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_sftp_starts_again() {
+    let server = "/usr/lib/openssh/sftp-server";
+    let Some(sshd) = sshd_path().filter(|_| Path::new(server).exists()) else {
+        eprintln!("VYTTY_TEST_SSHD not set or no sftp-server - skipped");
+        return;
+    };
+    let own = std::env::temp_dir().join(format!("vytty-sftp-server-{}", vytty_core::util::uid()));
+    std::fs::copy(server, &own).unwrap();
+    let srv = start_sshd(&sshd, &format!("Subsystem sftp {}", own.display()));
+    let (mgr, rec, dir) = manager();
+    mgr.open("c1".into(), json!({ "session": session(srv.port, false, json!([])), "cols": 80, "rows": 24 }));
+    until("connected", || rec.status("c1").as_deref() == Some("connected") || rec.closed("c1").is_some()).await;
+    mgr.sftp_op("c1", "list", &json!({ "path": "/" })).await.unwrap();
+    // Only the server this test started: its name is unique.
+    assert!(Command::new("pkill").arg("-f").arg(&own).status().unwrap().success());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mgr.sftp_op("c1", "list", &json!({ "path": "/" })).await.unwrap();
+    mgr.close("c1");
+    let _ = std::fs::remove_file(own);
+    let _ = std::fs::remove_dir_all(dir);
+    drop(srv);
+}
+
+/// Nothing here is lost because of a changed job, an empty server folder or a
+/// file of the user's own; and a file that never rests still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openssh_folder_sync_keeps_local_files() {
+    let Some(sshd) = sshd_path() else {
+        eprintln!("VYTTY_TEST_SSHD not set - skipped");
+        return;
+    };
+    let srv = start_sshd(&sshd, "");
+    let (mgr, rec, dir) = manager();
+    let (remote, local) = (dir.join("server-out"), dir.join("local-copy"));
+    std::fs::create_dir_all(remote.join("2025")).unwrap();
+    std::fs::create_dir_all(remote.join("2026")).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    for i in 0..12 {
+        std::fs::write(remote.join(format!("2025/r{i}.md")), format!("report {i}")).unwrap();
+    }
+    std::fs::write(remote.join("2025/README.md"), "theirs").unwrap();
+    std::fs::write(remote.join("2026/new.md"), "2026").unwrap();
+    // The user's own file, older than the one on the server.
+    std::fs::write(local.join("README.md"), "mine").unwrap();
+    std::fs::File::options().write(true).open(local.join("README.md")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000)).unwrap();
+
+    let job = |exclude: &str, folder: &str| json!({ "id": "j1", "spec": { "session": session(srv.port, false, json!([])) }, "remote": remote.join(folder), "local": local, "exclude": exclude, "mirrorDeletes": true });
+    let names = || {
+        let mut n: Vec<String> = std::fs::read_dir(&local).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| !n.ends_with(".vytty-part")).collect();
+        n.sort();
+        n
+    };
+    let message = || {
+        rec.events.lock().unwrap().iter().rev().find_map(|e| match e {
+            Event::SyncStatus { id, s } if id == "j1" => Some((s["state"].as_str().unwrap_or("").to_string(), s["message"].as_str().unwrap_or("").to_string())),
+            _ => None,
+        }).unwrap_or_default()
+    };
+    mgr.sync_start(&job("", "2025")).unwrap();
+    until("the first copy", || message().0 == "watching").await;
+    let kept: Vec<String> = names().into_iter().filter(|n| n.starts_with("README (local ")).collect();
+    assert_eq!(kept.len(), 1, "{:?}", names());
+    assert_eq!(std::fs::read_to_string(local.join(&kept[0])).unwrap(), "mine");
+
+    // One more job in the same folder, or inside it.
+    let mut other = job("", "2026");
+    other["id"] = json!("j2");
+    assert!(mgr.sync_start(&other).unwrap_err().to_string().contains("already uses"));
+    other["local"] = json!(local.join("inside"));
+    assert!(mgr.sync_start(&other).is_err());
+
+    // Skipped from now on: still on the server, so it stays here.
+    let restart = |j: Value| {
+        rec.events.lock().unwrap().retain(|e| !matches!(e, Event::SyncStatus { .. }));
+        mgr.sync_start(&j).unwrap();
+    };
+    restart(job("r1.md", "2025"));
+    until("the job with a skipped file", || message().0 == "watching").await;
+    assert!(local.join("r1.md").exists());
+
+    // The server folder is suddenly empty: Vytty asks, and keeps the files when told so.
+    std::fs::rename(remote.join("2025"), remote.join("away")).unwrap();
+    std::fs::create_dir_all(remote.join("2025")).unwrap();
+    restart(job("", "2025"));
+    until("the question", || message().0 == "question").await;
+    assert_eq!(message().1, "12 files are gone on the server");
+    assert_eq!(names().iter().filter(|n| n.starts_with('r')).count(), 12);
+    mgr.sync_answer("j1", false);
+    until("the answer", || message().0 == "watching").await;
+    assert_eq!(names().iter().filter(|n| n.starts_with('r')).count(), 12);
+
+    // Another folder on the server: what came from the first one stays.
+    std::fs::remove_dir_all(remote.join("2025")).unwrap();
+    std::fs::rename(remote.join("away"), remote.join("2025")).unwrap();
+    restart(job("", "2025"));
+    until("the files again", || message().0 == "watching").await;
+    restart(job("", "2026"));
+    until("the other folder", || local.join("new.md").exists() && message().0 == "watching").await;
+    assert_eq!(names().iter().filter(|n| n.starts_with('r')).count(), 12);
+
+    // A log that is written all the time is still copied now and then.
+    let log = remote.join("2026/app.log");
+    let end = Instant::now() + Duration::from_secs(14);
+    let mut lines = 0;
+    let mut seen = 0;
+    while Instant::now() < end {
+        use std::io::Write;
+        writeln!(std::fs::File::options().create(true).append(true).open(&log).unwrap(), "line").unwrap();
+        lines += 1;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        seen = seen.max(std::fs::read_to_string(local.join("app.log")).unwrap_or_default().lines().count());
+    }
+    assert!(seen > lines / 2, "{seen} of {lines} lines");
+    mgr.sync_stop("j1");
     let _ = std::fs::remove_dir_all(dir);
     drop(srv);
 }

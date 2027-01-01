@@ -33,19 +33,26 @@ pub fn report(app: &AppHandle, st: &Arc<App>, kind: &str, value: &Value) -> Valu
                 println!("[e2e] screenshot {} {}", file.display(), if ok { "ok" } else { "FAILED" });
             }
         }
+        // The close button, a moment later: the page may hang by then.
+        "close" => {
+            let (app, ms) = (app.clone(), value.as_u64().unwrap_or(500));
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.close();
+                }
+            });
+        }
         "done" => {
             let code = value.as_i64().unwrap_or(1) as i32;
             println!("[e2e] done, exit {code}");
             st.mgr.close_all();
             st.logger.flush();
-            let _ = app;
             // Exit right here with the test's code (a normal shutdown of the
             // window can report its own code on some platforms).
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                std::process::exit(code);
+                crate::watch::exit_now(code);
             });
         }
         _ => {}

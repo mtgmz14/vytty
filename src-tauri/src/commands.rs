@@ -21,15 +21,21 @@ pub async fn call(app: AppHandle, window: WebviewWindow, ch: String, args: Vec<V
     dispatch(&app, &window, &st, &ch, args).await.map_err(|e| vytty_core::util::err_text(&e))
 }
 
-/// The window's event channel; a reload of the page subscribes again.
+/// The window's event channel. A page that was loaded again has no tabs any
+/// more; `resume`: the same page, whose channel had fallen silent.
 #[tauri::command]
-pub fn subscribe(app: AppHandle, channel: Channel<Event>) {
+pub fn subscribe(app: AppHandle, channel: Channel<Event>, resume: Option<bool>) {
     if cfg!(debug_assertions) && std::env::var_os("VYTTY_TRACE").is_some() {
         eprintln!("[subscribe]");
     }
     let st = app.state::<Arc<App>>().inner().clone();
-    st.ui.cancel_all();
-    *st.channel.lock().unwrap() = Some(channel);
+    let before = st.channel.lock().unwrap().replace(channel);
+    if resume != Some(true) {
+        st.ui.cancel_all();
+        if before.is_some() {
+            st.mgr.close_tabs();
+        }
+    }
 }
 
 fn arg(args: &[Value], i: usize) -> Value {
@@ -76,13 +82,25 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             crate::on_ready(app, st);
             Value::Null
         }
+        // The UI cannot start: the page shows why, and the window may close at once.
+        "app:failed" => {
+            eprintln!("[vytty] startup failed: {}", a_s(0));
+            if st.launch.smoke_test {
+                std::process::exit(4);
+            }
+            st.failed.store(true, Ordering::SeqCst);
+            window.show()?;
+            window.set_focus()?;
+            Value::Null
+        }
         "settings:get" => st.settings.read().unwrap().clone(),
         "settings:save" => {
             // An autosave can overlap a dialog closing or an import. Serialize
-            // the entire update, including settings.json.tmp and its readback.
+            // the entire update, including its readback.
             let mut current = st.settings.write().unwrap();
             let saved = st.store.save_settings(&a(0))?;
             st.logger.configure(&saved["logging"]);
+            st.emit(Event::LogState { dir: st.logger.log_dir().to_string_lossy().to_string(), problem: st.logger.problem() });
             *current = saved.clone();
             saved
         }
@@ -92,14 +110,17 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             let dir = Some(PathBuf::from(a_s(0))).filter(|d| d.is_dir());
             json!(dialogs::open_dir(window, Opts { title: Some("Location of the data folder".into()), directory: dir, ..Default::default() }).await.map(|p| p.to_string_lossy().to_string()))
         }
-        "data:check" => json!(crate::datafolder::check(st, &a_s(0), &a_s(1))?),
+        "data:check" => {
+            let t = crate::datafolder::check(st, &a_s(0), &a_s(1))?;
+            json!({ "dir": t.dir, "existing": t.existing })
+        }
         "data:move" => {
-            crate::datafolder::change(app, window, st, &a_s(0), &a_s(1))?;
+            crate::datafolder::change(app, window, st, &a_s(0), &a_s(1), a(2) == json!(true))?;
             json!(true)
         }
 
         // ------------------------------------------------------- sessions
-        "sessions:get" => st.store.get_sessions(),
+        "sessions:get" => st.store.get_sessions()?,
         "sessions:save" => {
             st.store.save_sessions(&a(0))?;
             Value::Null
@@ -131,6 +152,10 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
                 bail!("Not a Vytty sessions file");
             }
             data
+        }
+        "sessions:checkSecrets" => {
+            vytty_core::vault::Vault::open_export(&a(0), &a_s(1))?;
+            Value::Null
         }
         "sessions:importSecrets" => {
             st.vault.import_secrets(&a(0), &a_s(1), &obj(a(2)))?;
@@ -170,6 +195,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         "vault:create" => st.vault.create(&a_s(0))?,
         "vault:unlock" => st.vault.unlock(&a_s(0))?,
         "vault:lock" => st.vault.lock(),
+        "vault:acceptNoMaster" => st.vault.accept_no_master()?,
         "vault:reset" => {
             let v = st.vault.clone();
             tokio::task::spawn_blocking(move || v.reset()).await?
@@ -211,6 +237,10 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             st.mgr.write(&a_s(0), &a_s(1));
             Value::Null
         }
+        "conn:ack" => {
+            st.mgr.drawn(&a_s(0), args.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+            Value::Null
+        }
         "conn:resize" => {
             let n = |i: usize| args.get(i).and_then(|v| v.as_u64()).unwrap_or(0).min(1000) as u16;
             st.mgr.resize(&a_s(0), n(1), n(2));
@@ -239,6 +269,10 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             st.mgr.sync_stop(&a_s(0));
             Value::Null
         }
+        "sync:answer" => {
+            st.mgr.sync_answer(&a_s(0), a(1).as_bool().unwrap_or(false));
+            Value::Null
+        }
         "sync:remove" => {
             st.mgr.sync_remove(&a_s(0));
             Value::Null
@@ -262,8 +296,9 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         "sftp:downloadTo" => {
             let o = Opts { title: Some("Download to…".into()), ..Default::default() };
             let Some(dir) = dialogs::open_dir(window, o).await else { return Ok(Value::Null) };
-            st.mgr.sftp_op(&a_s(0), "downloadPaths", &json!({ "items": a(1), "localDir": dir })).await?;
-            json!(dir)
+            let mut r = st.mgr.sftp_op(&a_s(0), "downloadPaths", &json!({ "items": a(1), "localDir": dir })).await?;
+            r["dir"] = json!(dir);
+            r
         }
         "sftp:prepareDrag" => {
             st.mgr.prepare_drag(&a_s(0), a(1).as_array().map(|v| v.as_slice()).unwrap_or(&[])).await?;
@@ -313,7 +348,7 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
         "shell:openPath" => {
             let p = PathBuf::from(a_s(0));
             if !is_dir(&p) {
-                bail!("Not a folder");
+                bail!("This folder does not exist: {}", p.display());
             }
             open::that_detached(&p)?;
             Value::Null
@@ -365,19 +400,24 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             }
             Value::Null
         }
+        "win:pong" => {
+            st.watch.pong();
+            Value::Null
+        }
         "win:close" => {
             if st.ready.load(Ordering::SeqCst) && !st.allow_close.load(Ordering::SeqCst) {
-                st.emit(Event::CloseRequest);
+                crate::watch::close_requested(app, st);
             } else {
                 window.close()?;
             }
             Value::Null
         }
+        "win:closeInsisted" => {
+            crate::watch::close_insisted(app, st);
+            Value::Null
+        }
         "win:forceClose" => {
-            st.allow_close.store(true, Ordering::SeqCst);
-            st.mgr.close_all();
-            st.logger.flush();
-            window.close()?;
+            crate::watch::force_close(app, st);
             Value::Null
         }
         "win:fullscreen" => {
@@ -393,6 +433,12 @@ async fn dispatch(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, ch: &s
             Value::Null
         }
         "win:drag" => {
+            // The call may arrive after a quick click has ended: the window
+            // would stick to the mouse then.
+            #[cfg(windows)]
+            if !crate::win::left_button_down() {
+                return Ok(Value::Null);
+            }
             window.start_dragging()?;
             Value::Null
         }

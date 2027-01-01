@@ -22,7 +22,6 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::AsyncWriteExt;
@@ -42,9 +41,10 @@ struct Latest {
     can_install: bool,
 }
 
-#[derive(Clone, Debug)]
 struct Prepared {
     file: PathBuf,
+    /// An MSI package: held from the check of its content until it is installed.
+    held: Option<crate::msi::Held>,
     target: PathBuf,
     side_by_side: bool,
     version: String,
@@ -58,7 +58,7 @@ pub struct Updater {
     keys: Vec<String>,
     latest: Mutex<Option<Latest>>,
     prepared: Mutex<Option<Prepared>>,
-    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     base_url: String,
     api_url: String,
     /// Where an MSI package is downloaded to (the program's folder is not writable).
@@ -71,13 +71,18 @@ pub struct Relaunch {
     pub exe: PathBuf,
     /// The package msiexec installs first.
     pub msi: Option<PathBuf>,
+    held: Option<crate::msi::Held>,
 }
 
 impl Relaunch {
     /// The process to start; `pid` is this one, which the new version waits for.
     pub fn command(&self, pid: u32) -> std::process::Command {
         if let Some(msi) = &self.msi {
-            return crate::msi::install_command(msi, &self.exe, pid);
+            let mut c = crate::msi::install_command(msi, &self.exe, pid);
+            if let Some(Err(e)) = self.held.as_ref().map(|h| h.pass_on(&mut c)) {
+                eprintln!("[vytty] update package: {e}");
+            }
+            return c;
         }
         let mut c = std::process::Command::new(&self.exe);
         c.arg(format!("--vytty-wait-pid={pid}")).current_dir(self.exe.parent().unwrap_or(Path::new(".")));
@@ -113,6 +118,13 @@ impl Updater {
     pub fn with_staging(mut self, dir: PathBuf) -> Self {
         self.staging = dir;
         self
+    }
+
+    /// Tests: the download comes from somewhere else.
+    pub fn point_asset_at(&self, url: &str) {
+        if let Some((_, u, _)) = self.latest.lock().unwrap().as_mut().and_then(|l| l.asset.as_mut()) {
+            *u = url.into();
+        }
     }
 
     pub fn mode(&self) -> Option<InstallMode> {
@@ -211,7 +223,7 @@ impl Updater {
 
     pub fn cancel(&self) {
         if let Some(c) = self.cancel.lock().unwrap().as_ref() {
-            c.store(true, Ordering::SeqCst);
+            c.notify_one();
         }
     }
 
@@ -228,17 +240,19 @@ impl Updater {
         let latest = self.latest.lock().unwrap().clone().filter(|l| l.can_install).ok_or_else(|| anyhow!("No update to download"))?;
         let mode = self.mode().ok_or_else(|| anyhow!("No update to download"))?;
         let (name, url, size) = latest.asset.clone().ok_or_else(|| anyhow!("No update to download"))?;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(tokio::sync::Notify::new());
         *self.cancel.lock().unwrap() = Some(cancel.clone());
         let target = self.launch.user_file();
         let dir = if mode == InstallMode::Msi {
-            std::fs::create_dir_all(&self.staging).map_err(|e| no_access(&self.staging, e))?;
-            self.staging.clone()
+            // A name nobody can prepare for.
+            let dir = self.staging.join(hex::encode(crate::util::random_bytes::<8>()));
+            std::fs::create_dir_all(&dir).map_err(|e| no_access(&dir, e))?;
+            dir
         } else {
             target.parent().map(Path::to_path_buf).ok_or_else(|| anyhow!("No folder for {}", target.display()))?
         };
         let part = dir.join(format!("{name}.download"));
-        let result = async {
+        let work = async {
             // 1. The signed checksum list decides what we accept.
             let (sums_text, signature) = tokio::try_join!(Self::fetch_text(latest.sums.as_deref().unwrap()), Self::fetch_text(latest.sig.as_deref().unwrap()))?;
             let expected = v::expected_hash(&sums_text, &signature, &self.keys, &name, &latest.version)?;
@@ -253,9 +267,6 @@ impl Updater {
             let mut got = 0u64;
             let mut stream = res.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                if cancel.load(Ordering::SeqCst) {
-                    bail!("Download cancelled");
-                }
                 let chunk = chunk?;
                 hash.update(&chunk);
                 out.write_all(&chunk).await?;
@@ -283,13 +294,30 @@ impl Updater {
             let dest = if side_by_side || mode == InstallMode::Msi { dir.join(&name) } else { PathBuf::from(format!("{}.new", target.display())) };
             let _ = std::fs::remove_file(&dest);
             crate::util::rename_retry(&part, &dest)?;
-            *self.prepared.lock().unwrap() = Some(Prepared { file: dest, target: target.clone(), side_by_side, version: latest.version.clone(), mode });
+            // msiexec runs as administrator: checked once more while nobody can
+            // change the file, and held like that until msiexec is done.
+            let held = if mode == InstallMode::Msi {
+                let mut h = crate::msi::Held::open(&dest)?;
+                if h.sha256()? != expected {
+                    bail!("The downloaded package was changed on this computer - not installed");
+                }
+                Some(h)
+            } else {
+                None
+            };
+            *self.prepared.lock().unwrap() = Some(Prepared { file: dest, held, target: target.clone(), side_by_side, version: latest.version.clone(), mode });
             Ok(latest.version.clone())
-        }
-        .await;
+        };
+        let result = tokio::select! {
+            r = work => r,
+            _ = cancel.notified() => Err(anyhow!("Download cancelled")),
+        };
         *self.cancel.lock().unwrap() = None;
         if result.is_err() {
             let _ = std::fs::remove_file(&part);
+            if mode == InstallMode::Msi {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
         result
     }
@@ -303,14 +331,14 @@ impl Updater {
 
     /// Arranges the switch to the new version; the caller starts `exe` and quits.
     pub fn install(&self) -> Result<Relaunch> {
-        let p = self.prepared.lock().unwrap().clone().ok_or_else(|| anyhow!("Nothing prepared"))?;
+        let p = self.prepared.lock().unwrap().take().ok_or_else(|| anyhow!("Nothing prepared"))?;
         if p.mode == InstallMode::Msi {
             self.write_state(json!({ "mode": p.mode.as_str(), "package": p.file, "version": p.version }));
-            return Ok(Relaunch { exe: p.target, msi: Some(p.file) });
+            return Ok(Relaunch { exe: p.target, msi: Some(p.file), held: p.held });
         }
         if p.side_by_side {
             self.write_state(json!({ "mode": p.mode.as_str(), "from": p.target, "to": p.file, "version": p.version }));
-            return Ok(Relaunch { exe: p.file, msi: None });
+            return Ok(Relaunch { exe: p.file, msi: None, held: None });
         }
         let old = PathBuf::from(format!("{}{OLD}", p.target.display()));
         let _ = std::fs::remove_file(&old);
@@ -323,7 +351,7 @@ impl Updater {
             let _ = std::fs::write(dir.join(CLEANUP_MARK), &p.version);
         }
         self.write_state(json!({ "mode": p.mode.as_str(), "from": old, "to": p.target, "version": p.version }));
-        Ok(Relaunch { exe: p.target, msi: None })
+        Ok(Relaunch { exe: p.target, msi: None, held: None })
     }
 
     /// A few seconds after a successful start: removes what the previous
@@ -334,6 +362,9 @@ impl Updater {
         let current = self.launch.user_file();
         let dir = current.parent().map(Path::to_path_buf).unwrap_or_default();
         let state = crate::util::read_json(&self.paths.update_state);
+        if mode == InstallMode::Msi {
+            crate::msi::let_go(&self.staging);
+        }
         if let Some(st) = &state {
             let same_version = crate::util::s(st.get("version")) == self.version;
             let from = crate::util::s(st.get("from"));
@@ -364,7 +395,7 @@ impl Updater {
         // An updated zip folder (also one updated by Vytty 0.10's updater).
         let mark = dir.join(CLEANUP_MARK);
         if mark.exists() {
-            if mode == InstallMode::Folder && dir.join("resources").join("app.asar").is_file() {
+            if mode == InstallMode::Folder && was_electron_vytty(&dir, state.as_ref()) {
                 removed.extend(remove_electron_files(&dir));
             }
             for p in walk_old_files(&dir, &self.paths.data_dir) {
@@ -454,6 +485,24 @@ const ELECTRON_FILES: [&str; 17] = [
     "ffmpeg.dll", "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll",
     "dxcompiler.dll", "dxil.dll", "LICENSE.electron.txt", "LICENSES.chromium.html",
 ];
+
+/// Are the Electron files in `dir` those of an old Vytty? Another program of
+/// that kind may live in the same folder.
+fn was_electron_vytty(dir: &Path, state: Option<&Value>) -> bool {
+    let asar = dir.join("resources").join("app.asar");
+    if !asar.is_file() {
+        return false;
+    }
+    let from = state.map(|s| crate::util::s(s.get("from_version"))).unwrap_or_default();
+    // Vytty 0.10 noted the folder it updated; later versions only the file.
+    let by_old_updater = state.is_some_and(|s| same_path(Path::new(&crate::util::s(s.get("folder"))), dir));
+    if by_old_updater || (!from.is_empty() && !v::newer(&from, "0.10.99")) {
+        return true;
+    }
+    let small = std::fs::metadata(&asar).is_ok_and(|m| m.len() < 64 << 20);
+    let has = |b: &[u8], w: &[u8]| b.windows(w.len()).any(|x| x == w);
+    small && std::fs::read(&asar).is_ok_and(|b| has(&b, br#""name": "vytty""#) || has(&b, br#""name":"vytty""#))
+}
 
 fn remove_electron_files(dir: &Path) -> Vec<PathBuf> {
     let mut removed = vec![];

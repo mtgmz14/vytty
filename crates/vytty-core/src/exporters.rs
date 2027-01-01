@@ -1,6 +1,6 @@
 //! Session export for other tools: an OpenSSH client config, CSV (Excel, CMDB)
 //! and an Ansible INI inventory. Passwords are never written to these files.
-use crate::util::{num, s};
+use crate::util::{host_ok, num, one_line, truthy};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,6 +22,11 @@ pub const EXPORTERS: &[Exporter] = &[
 
 pub fn exporter(id: &str) -> Option<&'static Exporter> {
     EXPORTERS.iter().find(|e| e.id == id)
+}
+
+/// A value as one line: a line break would start a directive of its own.
+fn s(v: Option<&Value>) -> String {
+    one_line(&crate::util::s(v))
 }
 
 fn list<'a>(tree: &'a Value, key: &str) -> Vec<&'a Value> {
@@ -66,10 +71,28 @@ impl AliasMaker {
 }
 
 fn quote_ssh(v: &str) -> String {
-    if v.contains(|c: char| c.is_whitespace() || c == '"') {
-        format!("\"{}\"", v.replace('"', ""))
+    let v = v.replace('"', "");
+    // OpenSSH takes a backslash before one of these as an escape.
+    let mut out = String::new();
+    for (i, c) in v.char_indices() {
+        if c == '\\' && v[i + 1..].chars().next().is_none_or(|n| "\\' ".contains(n)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if out.contains(|c: char| c.is_whitespace() || "'#".contains(c)) {
+        format!("\"{out}\"")
     } else {
-        v.to_string()
+        out
+    }
+}
+
+/// "host" as part of "host:port"; IPv6 needs its brackets there.
+fn bracketed(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
     }
 }
 
@@ -80,7 +103,7 @@ pub fn today() -> String {
 
 pub fn to_ssh_config(tree: &Value) -> String {
     let folders = list(tree, "folders");
-    let ssh: Vec<&Value> = list(tree, "sessions").into_iter().filter(|x| s(x.get("protocol")) == "ssh" && !s(x.get("host")).is_empty()).collect();
+    let ssh: Vec<&Value> = list(tree, "sessions").into_iter().filter(|x| s(x.get("protocol")) == "ssh" && host_ok(&s(x.get("host")))).collect();
     let mut maker = AliasMaker(HashSet::new());
     let aliases: HashMap<String, String> = ssh.iter().map(|x| (s(x.get("id")), maker.make(&s(x.get("name")), &s(x.get("host"))))).collect();
     let mut out = vec![format!("# Exported from Vytty on {} ({} SSH sessions)", today(), ssh.len()), String::new()];
@@ -94,32 +117,35 @@ pub fn to_ssh_config(tree: &Value) -> String {
             out.push(format!("# {}", label.join(" / ")));
         }
         out.push(format!("Host {alias}"));
-        out.push(format!("    HostName {}", s(x.get("host"))));
+        // "%" starts a token in these values.
+        out.push(format!("    HostName {}", s(x.get("host")).replace('%', "%%")));
         let user = s(x.get("username"));
         if !user.is_empty() {
             out.push(format!("    User {}", quote_ssh(&user)));
         }
         let port = num(x.get("port"));
         if port != 0.0 && port != 22.0 {
-            out.push(format!("    Port {}", s(x.get("port"))));
+            out.push(format!("    Port {}", port as u16));
         }
         let key = s(x.get("keyPath"));
         if !key.is_empty() {
-            out.push(format!("    IdentityFile {}", quote_ssh(&key)));
+            out.push(format!("    IdentityFile {}", quote_ssh(&key.replace('%', "%%"))));
         }
         if let Some(j) = x.get("jumpId").and_then(|v| v.as_str()).and_then(|j| aliases.get(j)) {
             out.push(format!("    ProxyJump {j}"));
         }
         for f in x.get("forwards").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
-            let lh = s(f.get("listenHost"));
-            let prefix = if !lh.is_empty() && lh != "127.0.0.1" { format!("{lh}:") } else { String::new() };
+            let (lh, dest) = (s(f.get("listenHost")), s(f.get("destHost")));
+            let port = |k: &str| Some(num(f.get(k))).filter(|p| (1.0..=65535.0).contains(p)).map(|p| p as u16);
+            let Some(listen) = port("listenPort").filter(|_| lh.is_empty() || lh == "*" || host_ok(&lh)) else { continue };
+            let prefix = if !lh.is_empty() && lh != "127.0.0.1" { format!("{}:", bracketed(&lh)) } else { String::new() };
             if s(f.get("type")) == "D" {
-                out.push(format!("    DynamicForward {prefix}{}", s(f.get("listenPort"))));
-            } else if !s(f.get("destHost")).is_empty() {
-                out.push(format!("    LocalForward {prefix}{} {}:{}", s(f.get("listenPort")), s(f.get("destHost")), s(f.get("destPort"))));
+                out.push(format!("    DynamicForward {prefix}{listen}"));
+            } else if let Some(to) = port("destPort").filter(|_| host_ok(&dest)) {
+                out.push(format!("    LocalForward {prefix}{listen} {}:{to}", bracketed(&dest)));
             }
         }
-        if crate::util::truthy(x.get("legacyAlgorithms")) {
+        if truthy(x.get("legacyAlgorithms")) {
             out.push("    KexAlgorithms +diffie-hellman-group14-sha1,diffie-hellman-group1-sha1".into());
             out.push("    HostKeyAlgorithms +ssh-rsa".into());
             out.push("    PubkeyAcceptedAlgorithms +ssh-rsa".into());
@@ -129,11 +155,12 @@ pub fn to_ssh_config(tree: &Value) -> String {
     out.join("\n")
 }
 
-const CSV_COLUMNS: [&str; 11] = ["name", "folder", "protocol", "host", "port", "username", "keyPath", "serialPath", "baudRate", "highlight", "notes"];
+const CSV_COLUMNS: [&str; 13] = ["name", "folder", "protocol", "host", "port", "username", "keyPath", "serialPath", "baudRate", "highlight", "notes", "shell", "shellArgs"];
 
 fn csv_field(v: &str) -> String {
-    // A leading = + - @ would be run as a formula by Excel.
-    let safe = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
+    // A leading = + - @ would be run as a formula by Excel. The import takes
+    // the apostrophe off again (and one of a value's own needs one too).
+    let safe = if v.trim_start_matches('\'').starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
     if safe.contains(['"', ',', '\n', '\r', ';']) {
         format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
@@ -145,7 +172,8 @@ pub fn to_csv(tree: &Value) -> String {
     let folders = list(tree, "folders");
     let mut rows = vec![CSV_COLUMNS.join(",")];
     for x in list(tree, "sessions") {
-        let folder = folder_path_of(&folders, x.get("folderId").and_then(|v| v.as_str())).join("/");
+        // "\/" is a slash in a folder's name.
+        let folder = folder_path_of(&folders, x.get("folderId").and_then(|v| v.as_str())).iter().map(|f| f.replace('/', "\\/")).collect::<Vec<_>>().join("/");
         let proto = s(x.get("protocol"));
         // Only the columns that belong to the session's protocol: an SSH
         // session carries no serial port or baud rate, a serial one no host.
@@ -154,11 +182,12 @@ pub fn to_csv(tree: &Value) -> String {
             "username" => proto != "local",
             "keyPath" => proto == "ssh",
             "serialPath" | "baudRate" => proto == "serial",
+            "shell" | "shellArgs" => proto == "local",
             _ => true,
         };
         let row: Vec<String> = CSV_COLUMNS
             .iter()
-            .map(|c| csv_field(&if *c == "folder" { folder.clone() } else if applies(c) { s(x.get(*c)) } else { String::new() }))
+            .map(|c| csv_field(&if *c == "folder" { folder.clone() } else if *c == "notes" { crate::util::s(x.get(*c)) } else if applies(c) { s(x.get(*c)) } else { String::new() }))
             .collect();
         rows.push(row.join(","));
     }
@@ -170,6 +199,15 @@ fn network_os(highlight: &str) -> Option<&'static str> {
         "cisco-ios" => Some("cisco.ios.ios"),
         "cisco-nxos" => Some("cisco.nxos.nxos"),
         _ => None,
+    }
+}
+
+/// A value of an inventory line, which Ansible splits like a shell.
+fn quote_ini(v: &str) -> String {
+    if !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || "@%+:,./_-".contains(c)) {
+        v.to_string()
+    } else {
+        format!("'{}'", v.replace('\'', "'\"'\"'"))
     }
 }
 
@@ -192,18 +230,18 @@ pub fn to_ansible_inventory(tree: &Value) -> String {
     };
     for x in list(tree, "sessions") {
         let proto = s(x.get("protocol"));
-        if s(x.get("host")).is_empty() || (proto != "ssh" && proto != "telnet") {
+        if !host_ok(&s(x.get("host"))) || (proto != "ssh" && proto != "telnet") {
             continue;
         }
         let g = group_name(folder_path_of(&folders, x.get("folderId").and_then(|v| v.as_str())));
-        let mut vars = vec![format!("ansible_host={}", s(x.get("host")))];
+        let mut vars = vec![format!("ansible_host={}", quote_ini(&s(x.get("host"))))];
         let port = num(x.get("port"));
         if port != 0.0 && port != if proto == "ssh" { 22.0 } else { 23.0 } {
-            vars.push(format!("ansible_port={}", s(x.get("port"))));
+            vars.push(format!("ansible_port={}", port as u16));
         }
         let user = s(x.get("username"));
         if !user.is_empty() {
-            vars.push(format!("ansible_user={user}"));
+            vars.push(format!("ansible_user={}", quote_ini(&user)));
         }
         if let Some(os) = network_os(&s(x.get("highlight"))) {
             vars.push("ansible_connection=ansible.netcommon.network_cli".into());

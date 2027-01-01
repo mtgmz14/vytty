@@ -1,0 +1,9 @@
+# cargo deny check advisories (.github/workflows/audit.yml)
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# A crate without a maintainer is not a vulnerability; Dependabot keeps the rest up to date.
+unmaintained = "none"
+ignore = []

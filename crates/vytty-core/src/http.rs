@@ -12,6 +12,8 @@ pub fn client() -> reqwest::Client {
             reqwest::Client::builder()
                 .user_agent(format!("Vytty/{}", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(Duration::from_secs(20))
+                // Between two pieces of an answer: a connection that died does not hang for ever.
+                .read_timeout(Duration::from_secs(60))
                 .tls_backend_rustls()
                 .build()
                 .expect("HTTP client")

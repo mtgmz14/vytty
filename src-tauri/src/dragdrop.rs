@@ -1,7 +1,7 @@
 //! Files in and out of the window.
 //!
-//! Out (SFTP panel -> file manager): small files are downloaded while the
-//! mouse is pressed and dragged as real files; large ones as empty
+//! Out (SFTP panel -> file manager): small files are downloaded when the drag
+//! begins and dragged as real files; large ones as empty
 //! placeholders whose drop target is then found by watching the user's
 //! folders (vytty_core::dragout), with the download going straight there.
 //!
@@ -21,6 +21,14 @@ fn native_drag(app: &AppHandle, window: &WebviewWindow, files: Vec<std::path::Pa
     let w = window.clone();
     let done = std::sync::Mutex::new(Some(done));
     let _ = app.run_on_main_thread(move || {
+        // A quick click is over before the files are ready. A drag started now
+        // would drop them on Vytty itself, or hold the mouse until the next click.
+        if !button_down(&w) {
+            if let Some(f) = done.lock().unwrap().take() {
+                f(false);
+            }
+            return;
+        }
         let finish = move |r: drag::DragResult, _pos: drag::CursorPosition| {
             if let Some(f) = done.lock().unwrap().take() {
                 f(matches!(r, drag::DragResult::Dropped));
@@ -37,6 +45,24 @@ fn native_drag(app: &AppHandle, window: &WebviewWindow, files: Vec<std::path::Pa
             eprintln!("[vytty] drag failed: {e}");
         }
     });
+}
+
+#[cfg(windows)]
+fn button_down(_window: &WebviewWindow) -> bool {
+    crate::win::left_button_down()
+}
+
+#[cfg(target_os = "linux")]
+fn button_down(window: &WebviewWindow) -> bool {
+    use gtk::prelude::*;
+    let Some(gw) = window.gtk_window().ok().and_then(|w| w.window()) else { return true };
+    let Some(mouse) = gw.display().default_seat().and_then(|s| s.pointer()) else { return true };
+    gw.device_position(&mouse).3.contains(gtk::gdk::ModifierType::BUTTON1_MASK)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn button_down(_window: &WebviewWindow) -> bool {
+    true
 }
 
 /// sftp:startDrag - `deferred` drags placeholders (large files, folders).
@@ -60,7 +86,7 @@ pub fn start(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, id: String,
             }
         };
         let since = SystemTime::now();
-        let home = dirs_home();
+        let home = home();
         // Watch the user's folders before the drag starts, so the drop is seen.
         let watch = vytty_core::dragout::watch_drop(&items[0], since, &home);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -77,14 +103,14 @@ pub fn start(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, id: String,
             return;
         };
         st.emit(Event::DragResult { r: json!({ "started": true, "dest": dest, "count": items.len(), "id": id }) });
-        match st.mgr.sftp_op(&id, "downloadPaths", &json!({ "items": items, "localDir": dest })).await {
-            Ok(_) => st.emit(Event::DragResult { r: json!({ "ok": true, "dest": dest, "count": items.len(), "id": id }) }),
+        match st.mgr.sftp_op(&id, "downloadPaths", &json!({ "items": items, "localDir": dest, "placeholders": true })).await {
+            Ok(r) => st.emit(Event::DragResult { r: json!({ "ok": true, "dest": dest, "count": items.len(), "files": r["files"], "skipped": r["skipped"], "id": id }) }),
             Err(e) => st.emit(Event::DragResult { r: json!({ "ok": false, "dest": dest, "error": e.to_string(), "id": id }) }),
         }
     });
 }
 
-fn dirs_home() -> std::path::PathBuf {
+pub fn home() -> std::path::PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(Into::into).unwrap_or_default()
 }
 

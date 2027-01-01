@@ -3,18 +3,62 @@
 (() => {
   const { el, $, icon, contextMenu, toast } = UI;
   const listeners = {};
+  const custom = { from: undefined, theme: null }; // the imported theme, checked
 
   // Interface styles (shape and density); colours come from the theme.
-  const UI_STYLES = {
+  const UI_STYLES = Object.assign(Object.create(null), {
     minimal: { name: 'Minimal', desc: 'Flat, square, hairline borders' },
     compact: { name: 'Compact', desc: 'Minimal and denser, for long session lists' },
     rounded: { name: 'Rounded', desc: 'The original soft look' },
-  };
+  });
   window.VYTTY_UI_STYLES = UI_STYLES;
   // Plain prompt glyph used as the brand mark (no gradient, follows the theme).
   const BRAND_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"><path d="M3 4l4 4-4 4M8.5 12.5H13"/></svg>';
 
+  // Writes one file. What could not be written stays in memory, the user is
+  // told, and it is tried again until it works.
+  function saver(what, write) {
+    let failed = null;
+    let timer = null;
+    // One at a time, or an older state could be written last. What changes
+    // meanwhile goes out once, after it.
+    let running = null;
+    let next = null;
+    const start = () => { running = write().finally(() => { running = null; }); return running; };
+    const inTurn = () => {
+      if (!running) return start();
+      if (!next) next = running.catch(() => {}).then(() => { next = null; return start(); });
+      return next;
+    };
+    const self = {
+      get failed() { return failed; },
+      // Throws; for a dialog that shows the error itself.
+      async now() {
+        clearTimeout(timer);
+        await inTurn();
+        if (failed) toast(`${what} saved`, 'ok', 3000, { key: what });
+        failed = null;
+      },
+      async save() {
+        try { await self.now(); return true; } catch (e) {
+          if (!failed) toast(`${what} could not be saved: ${e.message}\nVytty keeps trying.`, 'error', 0, { key: what });
+          failed = e;
+          clearTimeout(timer);
+          timer = setTimeout(() => self.save(), 10000);
+          return false;
+        }
+      },
+    };
+    return self;
+  }
+  const files = {
+    settings: saver('Settings', () => vytty.settings.save(App.settings)),
+    tree: saver('Sessions', () => vytty.sessions.save(App.tree)),
+  };
+  let used = null; // "last used" is waiting to be saved
+
   const App = {
+    openLogs: () => vytty.logs.open().catch((e) => toast(`Log folder: ${e.message}`, 'error', 6000)),
     settings: null,
     info: null,
     tree: { folders: [], sessions: [] },
@@ -29,28 +73,68 @@
     // Built-in themes plus one imported from another program (Tabby).
     get themes() {
       const c = App.settings.customTheme;
-      return c && c.ui && c.term && c.name ? { ...VYTTY_THEMES, custom: c } : VYTTY_THEMES;
+      if (c !== custom.from) { custom.from = c; custom.theme = c ? VyttySettings.theme(c) : null; }
+      return custom.theme ? { ...VYTTY_THEMES, custom: custom.theme } : VYTTY_THEMES;
     },
-    get theme() { return App.themes[App.settings.theme] || VYTTY_THEMES.graphite; },
+    get theme() {
+      const all = App.themes;
+      return Object.hasOwn(all, App.settings.theme) ? all[App.settings.theme] : VYTTY_THEMES.graphite;
+    },
 
+    // Both: true when written. If not, the change still counts in this window.
     async saveSettings() {
-      // Keep the same object: dialogs hold references into it.
-      await vytty.settings.save(App.settings);
+      const ok = await files.settings.save(); // the same object: dialogs hold references into it
       App.emit('settings');
+      return ok;
     },
 
     async saveTree() {
-      await vytty.sessions.save(App.tree);
+      const ok = await files.tree.save();
       App.emit('tree');
+      return ok;
+    },
+
+    // For a dialog that stays open when it fails: throws.
+    async trySaveTree() {
+      await files.tree.now();
+      App.emit('tree');
+    },
+
+    // A session was opened. That alone redraws nothing, and many at once are
+    // written once.
+    touch(session) {
+      session.lastUsed = Date.now();
+      clearTimeout(used);
+      used = setTimeout(() => { used = null; files.tree.save(); }, 2000);
+    },
+
+    // Before quitting: what is waiting, and once more what failed. Returns what
+    // still cannot be saved: [[what, error]].
+    async flush() {
+      if (used) { clearTimeout(used); used = null; await files.tree.save(); }
+      const left = [];
+      for (const [what, f] of [['Sessions', files.tree], ['Settings', files.settings]]) {
+        if (f.failed && !(await f.save())) left.push([what, f.failed.message]);
+      }
+      return left;
     },
 
     session(id) { return App.tree.sessions.find((s) => s.id === id); },
     folder(id) { return App.tree.folders.find((f) => f.id === id); },
-    folderPath(id) {
-      const parts = [];
-      let f = App.folder(id);
-      while (f) { parts.unshift(f.name); f = App.folder(f.parentId); }
-      return parts.join(' / ');
+    folderPath(id) { return App.folderPaths().get(id) || ''; },
+    // The path of every folder: id -> "Site / Role".
+    folderPaths() {
+      const byId = new Map(App.tree.folders.map((f) => [f.id, f]));
+      const paths = new Map();
+      const path = (f, depth) => {
+        if (!paths.has(f.id)) {
+          const up = depth < 100 && byId.get(f.parentId);
+          paths.set(f.id, up ? `${path(up, depth + 1)} / ${f.name}` : f.name);
+        }
+        return paths.get(f.id);
+      };
+      for (const f of App.tree.folders) path(f, 0);
+      return paths;
     },
 
     // Attach jump host session object so the main process has everything.
@@ -78,9 +162,19 @@
         return copy;
       };
       const copy = withCred(s);
-      if (s.jumpId && s.jumpId !== s.id) {
-        const j = App.session(s.jumpId);
-        if (j) copy.jump = { session: withCred(j) };
+      // The jump hosts of the way there, each with its own; the backend refuses
+      // one that no longer exists (session: null) and a circle.
+      const seen = new Set([s.id]);
+      let at = s;
+      let out = copy;
+      while (at.jumpId) {
+        const circle = seen.has(at.jumpId);
+        const j = circle ? null : App.session(at.jumpId);
+        out.jump = { session: j ? withCred(j) : null, circle };
+        if (!j) break;
+        seen.add(j.id);
+        at = j;
+        out = out.jump.session;
       }
       return copy;
     },
@@ -88,8 +182,9 @@
     applyTheme() {
       const th = App.theme;
       const root = document.documentElement;
-      const map = { bg: '--bg', panel: '--panel', surface: '--surface', border: '--border', text: '--text', muted: '--muted', accent: '--accent', accentText: '--accent-text', danger: '--danger', ok: '--ok', warn: '--warn' };
-      for (const [k, v] of Object.entries(map)) root.style.setProperty(v, th.ui[k]);
+      const map = { bg: '--bg', panel: '--panel', surface: '--surface', border: '--border', text: '--text', muted: '--muted', accent: '--accent', accentText: '--accent-text', danger: '--danger', dangerText: '--danger-text', ok: '--ok', warn: '--warn' };
+      const ui = VyttyContrast.readable(th.ui);
+      for (const [k, v] of Object.entries(map)) root.style.setProperty(v, ui[k]);
       root.style.setProperty('--term-bg', th.term.background);
       root.classList.toggle('light', !th.dark);
       root.dataset.ui = UI_STYLES[App.settings.uiStyle] ? App.settings.uiStyle : 'minimal';
@@ -114,7 +209,7 @@
         { header: 'Interface' },
         ...Object.entries(UI_STYLES).map(([id, st]) => ({ label: st.name, checked: (App.settings.uiStyle || 'minimal') === id, action: () => App.setStyle(id) })),
         '-',
-        { header: 'Colours' },
+        { header: 'Colors' },
         ...Object.entries(App.themes).map(([id, th]) => ({ label: th.name, checked: App.settings.theme === id, action: () => App.setTheme(id) })),
       ];
     },
@@ -157,7 +252,7 @@
         contextMenu(r.left, r.bottom + 4, localShellMenu());
       }),
       btn('broadcast', '', () => App.toggleMultiExec(), 'btn-multiexec'),
-      btn('logs', 'Open log folder', () => vytty.logs.open()),
+      btn('logs', 'Open log folder', () => App.openLogs()),
       btn('palette', 'Theme', (e) => {
         const r = e.currentTarget.getBoundingClientRect();
         contextMenu(r.left - 120, r.bottom + 4, App.themeMenuItems());
@@ -198,16 +293,20 @@
   function renderStatus() {
     const sb = $('#statusbar');
     const t = App.active;
-    const item = (content, opts = {}) => el(`div.sb-item${opts.click ? '.click' : ''}${opts.grow ? '.sb-grow' : ''}`, { title: opts.title || '', on: opts.click ? { click: opts.click } : undefined }, content);
+    const item = (content, opts = {}) => el(`${opts.click ? 'button' : 'div'}.sb-item${opts.click ? '.click' : ''}${opts.grow ? '.sb-grow' : ''}`, { title: opts.title || '', type: opts.click ? 'button' : undefined, on: opts.click ? { click: opts.click } : undefined }, content);
     const parts = [];
     if (t) {
-      parts.push(item([el(`span.status-dot.${t.state}`), t.statusText || t.state], { grow: true, title: t.statusText }));
+      parts.push(item([el(`span.status-dot.${t.state}`), el('span.sb-text', { text: t.statusText || t.state })], { grow: true, title: t.statusText }));
     } else {
-      parts.push(item(`Vytty ${App.info.version} · ${App.tree.sessions.length} saved sessions`, { grow: true }));
+      parts.push(item(`Vytty ${App.info.version} · ${App.count(App.tree.sessions.length, 'saved session')}`, { grow: true }));
     }
     if (transfer) {
       const pct = transfer.total ? Math.round((transfer.transferred / transfer.total) * 100) : 0;
-      parts.push(item([icon(transfer.op === 'download' ? 'download' : 'upload', 12), `${transfer.name} ${pct}%`, el('div.progress', el('div', { style: { width: `${pct}%` } }))]));
+      const { id, name, op, files } = transfer;
+      const bar = item([icon(op === 'download' ? 'download' : 'upload', 12), el('span.sb-name', { text: `${name} ${pct}%${files ? ` · ${files} done` : ''}` }), el('div.progress', el('div', { style: { width: `${pct}%` } })),
+        el('button.icon-btn.sb-cancel', { title: `Cancel the ${op}`, on: { click: () => vytty.sftp.cancel(id).catch(() => {}) } }, icon('x', 11))]);
+      bar.classList.add('sb-transfer');
+      parts.push(bar);
     }
     if (App.multiExec) parts.push(item(el('span.badge.warn', { text: 'MULTI-EXEC' }), { click: () => App.toggleMultiExec(), title: 'Click to turn off' }));
     if (t) {
@@ -215,17 +314,18 @@
       parts.push(item([icon('code', 12), App.settings.highlight.enabled ? prof : 'Highlight off'], {
         click: (e) => {
           const r = e.currentTarget.getBoundingClientRect();
-          contextMenu(r.left, r.top - 10 - 34 * 6, [
+          contextMenu(r.left, r.top, [
             { header: 'Highlighting for this tab' },
             ...Object.entries(VyttyHighlight.PROFILES).map(([k, name]) => ({ label: name, checked: t.hlProfile === k, action: () => t.setHighlight(k) })),
-          ]);
+          ], { anchor: e.currentTarget });
         },
         title: 'Syntax highlighting profile',
       }));
       const logOn = App.settings.logging.enabled && t.logEnabled;
-      parts.push(item([el(`span.badge.${logOn ? 'ok' : 'off'}`, { text: logOn ? 'LOG' : 'NO LOG' })], {
-        click: () => vytty.logs.open(),
-        title: logOn ? `Logging to ${App.info.logDir} (one file per host and day: hostname#YYYY-MM-DD.log)\nClick to open the log folder` : 'Logging disabled',
+      const bad = logOn && App.logProblem;
+      parts.push(item([el(`span.badge.${bad ? 'err' : logOn ? 'ok' : 'off'}`, { text: bad ? 'LOG!' : logOn ? 'LOG' : 'NO LOG' })], {
+        click: () => App.openLogs(),
+        title: bad ? `The log cannot be written: ${bad}` : logOn ? `Logging to ${App.info.logDir} (one file per host and day: hostname#YYYY-MM-DD.log)\nClick to open the log folder` : 'Logging disabled',
       }));
       if (t.term) parts.push(item(`${t.term.cols}×${t.term.rows}`));
     }
@@ -235,11 +335,16 @@
     }));
     sb.replaceChildren(...parts);
   }
+  App.count = (n, word, many) => `${n} ${n === 1 ? word : many || `${word}s`}`;
   App.renderStatus = renderStatus;
   const statusSoon = UI.debounce(renderStatus, 50);
   for (const ev of ['tab-changed', 'tab-state', 'multiexec', 'settings', 'vault', 'tree', 'resize']) App.on(ev, statusSoon);
+  let transferEnd = null;
   App.setTransfer = (p) => {
-    transfer = p && p.transferred < p.total ? p : null;
+    clearTimeout(transferEnd);
+    if (p) transfer = p;
+    // Between two files of one transfer it stays: the next one follows at once.
+    else transferEnd = setTimeout(() => { transfer = null; statusSoon(); }, 150);
     statusSoon();
   };
 
@@ -268,7 +373,7 @@
           item('Quick connect', kbd(App.keyFor('quickConnect')), () => $('#qc-input').focus()),
           item('Local shell', App.info.platform === 'win32' ? 'PowerShell, CMD, WSL…' : 'bash, zsh…', shellMenu),
           item('Import sessions…', 'MobaXterm, PuTTY, SecureCRT, mRemoteNG, Tabby, SSH config, CSV', () => App.emit('open-settings', 'Import / export')),
-          item('Session logs', 'Open the log folder', () => vytty.logs.open()))),
+          item('Session logs', 'Open the log folder', () => App.openLogs()))),
       recent.length ? el('div.welcome-section',
         el('h3', { text: 'Recent' }),
         el('div.welcome-list', recent.map((s) => item(s.name, `${s.protocol.toUpperCase()} · ${s.host || s.serialPath || s.shell || ''}`, () => App.emit('open-session', s),
@@ -283,6 +388,7 @@
   }
   App.renderWelcome = renderWelcome;
   App.on('tree', () => { if (!App.tabs.length) renderWelcome(); });
+  App.on('tab-changed', (t) => { if (!t) renderWelcome(); }); // the recent sessions
   App.on('settings', () => { if (!App.tabs.length) renderWelcome(); }); // the keys
   App.on('tab-changed', () => { $('#welcome').classList.toggle('hidden', App.tabs.length > 0); });
 
@@ -290,14 +396,14 @@
   function initResizer() {
     const r = $('#resizer');
     const root = document.documentElement;
-    root.style.setProperty('--sidebar-w', `${App.settings.sidebarWidth || 260}px`);
+    root.style.setProperty('--sidebar-w', `${App.settings.sidebarWidth}px`);
     $('#sidebar').classList.toggle('collapsed', !App.settings.sidebarVisible);
     App.emit('layout');
     r.addEventListener('mousedown', (e) => {
       e.preventDefault();
       r.classList.add('drag');
       const move = (ev) => {
-        const w = Math.max(180, Math.min(560, ev.clientX));
+        const w = Math.round(Math.max(180, Math.min(560, window.innerWidth / 2, ev.clientX)));
         root.style.setProperty('--sidebar-w', `${w}px`);
         App.settings.sidebarWidth = w;
         App.emit('layout');

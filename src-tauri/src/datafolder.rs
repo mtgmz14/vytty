@@ -14,19 +14,23 @@ pub fn info(st: &App) -> Value {
     datadir::ui_info(&st.location, &st.launch, &st.user_dirs)
 }
 
-/// The folder the data would move to; an error says why it cannot.
-pub fn check(st: &App, location: &str, name: &str) -> Result<String> {
+/// The folder the data would move to (or that would be used, when it has data
+/// already); an error says why it cannot.
+pub fn check(st: &App, location: &str, name: &str) -> Result<datadir::Target> {
     if let Some(why) = datadir::fixed_reason(st.location.source) {
         bail!("{why}");
     }
-    Ok(datadir::check_target(&st.paths.data_dir, location, name)?.to_string_lossy().to_string())
+    datadir::check_target(&st.location, location, name)
 }
 
 /// Notes the move and restarts: the new process waits until this one has
 /// ended (and let go of every file in the folder) before it moves it.
-pub fn change(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, location: &str, name: &str) -> Result<()> {
+pub fn change(app: &AppHandle, window: &WebviewWindow, st: &Arc<App>, location: &str, name: &str, existing: bool) -> Result<()> {
     let target = check(st, location, name)?;
-    let before = datadir::request_move(&st.launch, &st.user_dirs, &st.paths.data_dir, Path::new(&target))?;
+    if target.existing != existing {
+        bail!("{} has changed meanwhile", target.dir.display());
+    }
+    let before = if existing { datadir::use_existing(&st.launch, &st.user_dirs, &target.dir)? } else { datadir::request_move(&st.launch, &st.user_dirs, &st.paths.data_dir, &target.dir)? };
     let exe = st.launch.user_file();
     let started = std::process::Command::new(&exe)
         .arg(format!("--vytty-wait-pid={}", std::process::id()))

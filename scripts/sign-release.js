@@ -8,8 +8,9 @@
 //   node scripts/sign-release.js v0.10.0
 //
 // It downloads every file of the release, checks it against SHA256SUMS.txt,
-// and checks that GitHub holds a build provenance attestation for it from this
+// and verifies its build provenance (gh attestation verify): signed by this
 // tag's run of the release workflow, built from the commit the tag points to.
+// Anything that does not check out ends the script before the key is used.
 // Then it signs SHA256SUMS.txt (the private key never leaves this computer),
 // checks the signature exactly the way the app does, uploads
 // SHA256SUMS.txt.sig and publishes the release.
@@ -19,8 +20,9 @@
 //                       ~/.config/vytty-release/update-signing-key.pem
 //   --repo <owner/name> default: mtgmz14/vytty
 //   --no-publish        sign, but leave the release a draft
-//   --skip-provenance   do not look up the build attestations
-// Needs the GitHub CLI (gh), logged in with write access to the repository.
+//   --skip-provenance   do not verify the build attestations (an emergency only)
+//   --gh <file>         another GitHub CLI; default: env VYTTY_GH, then gh
+// Needs a current GitHub CLI (gh), logged in with write access to the repository.
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -32,13 +34,13 @@ const KEYS = require('./lib/update-keys');
 const DEFAULT_REPO = 'mtgmz14/vytty';
 const WORKFLOW = '.github/workflows/release.yml';
 const DEFAULT_KEY = path.join(os.homedir(), '.config', 'vytty-release', 'update-signing-key.pem');
-const USAGE = 'Usage: node scripts/sign-release.js v<version> [--key file.pem] [--repo owner/name] [--no-publish] [--skip-provenance]';
+const USAGE = 'Usage: node scripts/sign-release.js v<version> [--key file.pem] [--repo owner/name] [--no-publish] [--skip-provenance] [--gh file]';
 
 function parseArgs(argv, env = process.env) {
-  const o = { tag: '', key: env.VYTTY_UPDATE_SIGNING_KEY_FILE || DEFAULT_KEY, repo: DEFAULT_REPO, publish: true, provenance: true };
+  const o = { tag: '', key: env.VYTTY_UPDATE_SIGNING_KEY_FILE || DEFAULT_KEY, repo: DEFAULT_REPO, publish: true, provenance: true, gh: env.VYTTY_GH || 'gh' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--key' || a === '--repo') {
+    if (a === '--key' || a === '--repo' || a === '--gh') {
       if (!argv[i + 1]) throw new Error(`${a} needs a value\n${USAGE}`);
       o[a.slice(2)] = argv[++i];
     } else if (a === '--no-publish') o.publish = false;
@@ -82,19 +84,6 @@ async function checkFiles({ dir, sumsText, assetNames, version }) {
   return entries;
 }
 
-// The in-toto statements in a response of GitHub's attestations API.
-function statementsFrom(response) {
-  const out = [];
-  for (const a of (response && response.attestations) || []) {
-    const env = a && a.bundle && a.bundle.dsseEnvelope;
-    if (!env || !env.payload) continue;
-    try {
-      out.push(JSON.parse(Buffer.from(env.payload, 'base64').toString('utf8')));
-    } catch { /* not a statement */ }
-  }
-  return out;
-}
-
 // Does a SLSA provenance statement say this file was built by the release
 // workflow of `repo`, run for `tag`, from `commit`?
 function matchProvenance(statement, { repo, tag, sha256, commit }) {
@@ -103,33 +92,49 @@ function matchProvenance(statement, { repo, tag, sha256, commit }) {
   const def = (statement.predicate && statement.predicate.buildDefinition) || {};
   const wf = (def.externalParameters && def.externalParameters.workflow) || {};
   if (wf.repository !== `https://github.com/${repo}` || wf.ref !== `refs/tags/${tag}` || wf.path !== WORKFLOW) return false;
-  if (commit && !(def.resolvedDependencies || []).some((d) => d && d.digest && d.digest.gitCommit === commit)) return false;
+  if (!commit || !(def.resolvedDependencies || []).some((d) => d && d.digest && d.digest.gitCommit === commit)) return false;
   return true;
 }
 
+let ghFile = 'gh';
 function gh(args, opts = {}) {
   try {
-    return execFileSync('gh', args, { encoding: 'utf8', stdio: opts.stdio || ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+    return execFileSync(ghFile, args, { encoding: 'utf8', stdio: opts.stdio || ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
   } catch (err) {
     const detail = String(err.stderr || '').trim() || err.message;
     throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${detail}`);
   }
 }
 
-function provenance({ repo, tag, commit, sha256 }) {
-  let res;
+// What gh has to verify about a file: signed (Sigstore) by the release workflow
+// of `repo` in a run for `tag`, from `commit`, on GitHub's own machines.
+const verifyArgs = (file, { repo, tag, commit }) => ['attestation', 'verify', file, '--repo', repo, '--signer-workflow', `${repo}/${WORKFLOW}`,
+  '--source-ref', `refs/tags/${tag}`, '--source-digest', commit, '--deny-self-hosted-runners', '--format', 'json'];
+
+// Verifies the build provenance of one file with `gh attestation verify`,
+// which checks the signature and the identity in its certificate. Throws
+// unless gh confirmed at least one attestation that also names this file.
+function provenance({ file, repo, tag, commit, sha256, run = gh }) {
+  const name = path.basename(file);
+  let list;
   try {
-    res = JSON.parse(gh(['api', `repos/${repo}/attestations/sha256:${sha256}`]));
+    list = JSON.parse(run(verifyArgs(file, { repo, tag, commit })));
   } catch (err) {
-    throw new Error(`No build provenance attestation for sha256:${sha256} (${err.message})`);
+    throw new Error(`${name}: no valid build provenance (${err.message})`);
   }
-  const count = (res.attestations || []).length;
-  if (!count) throw new Error(`No build provenance attestation for sha256:${sha256}`);
-  const statements = statementsFrom(res);
-  if (!statements.length) return `${count} attestation(s), not inline - check with gh attestation verify`;
+  const statements = (Array.isArray(list) ? list : []).map((a) => a && a.verificationResult && a.verificationResult.statement).filter(Boolean);
   const hit = statements.find((s) => matchProvenance(s, { repo, tag, sha256, commit }));
-  if (!hit) throw new Error(`The attestation for sha256:${sha256} is not from ${WORKFLOW} at ${tag} (${commit.slice(0, 7)})`);
-  return `built by ${(hit.runDetails && hit.runDetails.metadata && hit.runDetails.metadata.invocationId) || WORKFLOW}`;
+  if (!hit) throw new Error(`${name}: the build provenance is not from ${WORKFLOW} at ${tag} (${commit.slice(0, 7)})`);
+  const details = (hit.predicate && hit.predicate.runDetails) || {};
+  return `built by ${(details.metadata && details.metadata.invocationId) || WORKFLOW}`;
+}
+
+// Older versions of gh cannot verify attestations, or not all of the above.
+function checkGh(run = gh) {
+  let help = '';
+  try { help = run(['attestation', 'verify', '--help']); } catch { /* unknown command */ }
+  if (/--source-digest\b/.test(help) && /--signer-workflow\b/.test(help)) return;
+  throw new Error('This version of the GitHub CLI cannot verify build provenance. Install the current one from https://cli.github.com, or name another copy with --gh <file>.');
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -165,8 +170,12 @@ async function checkPublic(repo, tag, sig, expectLatest) {
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   const version = o.tag.slice(1);
+  ghFile = o.gh;
   const pem = fs.readFileSync(o.key, 'utf8');
   if (!KEYS.includes(publicKeyOf(pem))) throw new Error(`${o.key} is not a key Vytty trusts (update-keys.json)`);
+
+  if (o.provenance) checkGh();
+  else console.warn('WARNING: --skip-provenance - nothing proves that these files were built by the release workflow.');
 
   const rel = JSON.parse(gh(['release', 'view', o.tag, '--repo', o.repo, '--json', 'tagName,isDraft,assets']));
   const names = rel.assets.map((a) => a.name);
@@ -184,7 +193,7 @@ async function main() {
 
     if (o.provenance) {
       const commit = gh(['api', `repos/${o.repo}/commits/${o.tag}`, '--jq', '.sha']).trim();
-      for (const [n, h] of entries) console.log(`  provenance  ${n}: ${provenance({ repo: o.repo, tag: o.tag, commit, sha256: h })}`);
+      for (const [n, h] of entries) console.log(`  provenance  ${n}: ${provenance({ file: path.join(dir, n), repo: o.repo, tag: o.tag, commit, sha256: h })}`);
     }
 
     sig = V.sign(sumsText, pem);
@@ -222,4 +231,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseArgs, publicKeyOf, requiredAssets, checkFiles, statementsFrom, matchProvenance };
+module.exports = { parseArgs, publicKeyOf, requiredAssets, checkFiles, matchProvenance, provenance, verifyArgs, checkGh };

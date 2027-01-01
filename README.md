@@ -24,7 +24,7 @@ Settings (a USB stick works too).
 
 **Connections**
 - SSH (password, private key incl. `.ppk`, Pageant/OpenSSH agent, keyboard-interactive/MFA)
-- SSH jump host (bastion), local port forwarding and SOCKS5 dynamic forwarding
+- SSH jump hosts (bastions, also several in a row), local port forwarding and SOCKS5 dynamic forwarding
 - "Legacy algorithms" switch for old devices and servers (`diffie-hellman-group1`, `ssh-rsa`, `aes-cbc`)
 - Telnet with NAWS/TTYPE negotiation and **auto-login** (answers `Username:` / `Password:` prompts)
 - Serial console (COM ports; baud, data bits, parity, stop bits, flow control)
@@ -43,8 +43,9 @@ Settings (a USB stick works too).
 **Integrations**
 - **Import** sessions from **MobaXterm**, **PuTTY / KiTTY** (`.reg` export), **SecureCRT** (XML export or the session
   folder), **mRemoteNG** (`confCons.xml`, passwords included), **Tabby** (`config.yaml`: profiles, groups, vault
-  passwords and keys, terminal settings and colours), **OpenSSH** `~/.ssh/config` (ProxyJump, forwards) and
-  **CSV** (Excel, CMDB / IPAM exports). Importing the same file twice does not duplicate anything
+  passwords and keys, terminal settings and colors), **OpenSSH** `~/.ssh/config` (ProxyJump, forwards) and
+  **CSV** (Excel, CMDB / IPAM exports). Importing the same file twice does not duplicate anything; where the file has
+  another password than the vault, Vytty asks which one to keep
 - **Export** to an OpenSSH config, CSV and an **Ansible** inventory (groups from folders, `ansible_network_os` from
   the highlighting profile)
 - **NetBox**: every device (and optionally VM) becomes a session, in folders by site / role / tenant; syncing again
@@ -73,8 +74,8 @@ Settings (a USB stick works too).
   jump host to a device and back is followed. Fixed profiles per session or tab: **General**, **Cisco IOS / IOS-XE**,
   **Cisco NX-OS** or none
 - Network device rules: interfaces (`GigabitEthernet1/0/1`, `Eth1/1`, `Po10`, `Vlan10`…), up / down / err-disabled
-  states, syslog messages coloured by severity (`%LINK-3-UPDOWN`), CLI errors, config sections, route codes
-- Output that is already coloured by the remote side, and full-screen apps (vim, htop, less), are left untouched
+  states, syslog messages colored by severity (`%LINK-3-UPDOWN`), CLI errors, config sections, route codes
+- Output that is already colored by the remote side, and full-screen apps (vim, htop, less), are left untouched
 - Custom regex rules with a live preview
 
 **Logging**
@@ -125,7 +126,7 @@ Settings (a USB stick works too).
 **Look**
 
 Three interface styles - **Minimal** (flat, square, hairline borders; the default), **Compact** (denser, for long
-session lists) and **Rounded** - and 18 themes that colour both the UI and the terminal: Graphite, Paper, Mono Dark,
+session lists) and **Rounded** - and 18 themes that color both the UI and the terminal: Graphite, Paper, Mono Dark,
 Mono Light, Classic, Amber, Vytty Dark, Vytty Light, Dracula, Nord, Tokyo Night, Catppuccin Mocha, Gruvbox Dark,
 Solarized Dark, Solarized Light, Monokai, One Dark, Green Phosphor.
 
@@ -146,20 +147,19 @@ vault; data of an older version (`VyttyData` next to the program) is moved there
 Microsoft Edge WebView2 Runtime that comes with Windows 10 and 11 (if a locked-down PC lacks it, Vytty says so).
 
 **Verifying a download.** `SHA256SUMS.txt` in every release lists the SHA-256 of each file (`Get-FileHash` on
-Windows, `sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux), and `gh attestation verify <file> --repo
-mtgmz14/vytty` proves the file was built by this repository's GitHub Actions workflow.
+Windows, `sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux). That this repository's release workflow built a
+file can be verified as well: see [SECURITY.md](SECURITY.md).
 
 **Updates.** Vytty checks for new releases at startup and every 6 hours and asks before it does anything. An update
 is installed only when its SHA-256 matches the release's checksum list *and* that list carries a valid Ed25519
 signature from the key built into Vytty - a modified or corrupted file is refused. `Vytty-x.y.z-portable.exe` is not
 replaced while in use: the new version is saved next to it and started, and the old file is removed after the new
-version has started (a renamed copy such as `Vytty.exe` is swapped in place). No helper programs or scripts are
-involved. A copy installed from the MSI downloads the new `Vytty-x.y.z.msi` (to `%TEMP%`, checked the same way) and
+version has started (a renamed copy such as `Vytty.exe` is swapped in place). The portable version needs no helper
+programs or scripts for this. A copy installed from the MSI downloads the new `Vytty-x.y.z.msi` (to `%TEMP%`, checked the same way) and
 hands it to Windows Installer (`msiexec /passive`, started by a one-line `cmd` that waits for it and then starts Vytty
 again): Windows asks for administrator permission and replaces the old version. If you cancel, the old version
 starts again. In **Settings → About** you can switch to *Only
-tell me* (Vytty never downloads anything - the right choice on managed work PCs) or turn the check off. Copies
-installed with winget are updated with `winget upgrade`.
+tell me* (Vytty never downloads anything - the right choice on managed work PCs) or turn the check off.
 
 **Endpoint protection (CrowdStrike, Defender).** The binaries are not code-signed yet, so machine-learning based
 scanners may flag a new release. Since 0.11 there is no self-extracting launcher any more - just one executable. See
@@ -195,8 +195,9 @@ The file is still `vytty-sessions` version 1. Older files work and older release
   file asks for its master password)
 - **Tabby**: `config.yaml` (`%APPDATA%\tabby`, `~/.config/tabby` on Linux) - profiles, groups, jump hosts, forwards;
   passwords and keys from Tabby's vault (asks for its passphrase) or the Windows Credential Manager; optionally the
-  terminal settings and the colour scheme
-- **OpenSSH**: `~/.ssh/config` - `Host *` defaults, `ProxyJump` (as a jump host), `LocalForward` / `DynamicForward`
+  terminal settings and the color scheme
+- **OpenSSH**: `~/.ssh/config` - one session per host name, with everything that applies to it (patterns such as
+  `Host prod-*` included), `ProxyJump` (as jump hosts), `LocalForward` / `DynamicForward`; what is left out is listed
 - **CSV**: a header row with any of `name, host, port, protocol, username, folder, notes, key, serial, baud, platform`
 
 ### MobaXterm
@@ -234,7 +235,10 @@ moves there). With **Ctrl+C copies the selection, Ctrl+V pastes** (Settings → 
 ## Data folder
 
 `Documents\Vytty` by default; **Settings → About → Change…** moves it elsewhere or renames it (Vytty restarts and
-takes everything along). The program file itself can be anywhere.
+takes everything along). A folder that already holds Vytty's data can be chosen as well; it is then used as it is.
+If the folder is on a drive or a share that is not connected, Vytty says so and does not start a new one in its place.
+The program file itself can be anywhere. The web view's caches are kept on the computer
+(`%LOCALAPPDATA%\Vytty\WebView`), not in the data folder.
 
 ```
 Documents/Vytty/

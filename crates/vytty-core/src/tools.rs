@@ -1,10 +1,10 @@
 //! External tools: open a session's host in another program (WinSCP,
 //! FileZilla, PuTTY, Remote Desktop, a browser...). Programs are started
 //! directly with an argument list - never through a shell - so values such as
-//! a host name cannot inject commands. Nothing runs unless the user picks the
+//! a host name cannot inject commands (see `arguments`). Nothing runs unless the user picks the
 //! tool from a menu.
 use crate::conn::split_args;
-use crate::util::s;
+use crate::util::{host_ok, one_line, s};
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -31,9 +31,31 @@ fn vars(session: &Value) -> Vec<(&'static str, String)> {
 }
 
 pub fn expand(template: &str, session: &Value) -> String {
+    expand_with(template, session, |x| x.to_string())
+}
+
+fn expand_with(template: &str, session: &Value, value: impl Fn(&str) -> String) -> String {
     static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{(host|port|user|name|protocol|keyPath|userAt)\}").unwrap());
     let v = vars(session);
-    VAR.replace_all(template, |c: &regex::Captures| v.iter().find(|(k, _)| *k == &c[1]).map(|(_, x)| x.clone()).unwrap_or_default()).into_owned()
+    VAR.replace_all(template, |c: &regex::Captures| v.iter().find(|(k, _)| *k == &c[1]).map(|(_, x)| value(x)).unwrap_or_default()).into_owned()
+}
+
+/// The arguments of a template. A value from the session stays a value: it
+/// cannot become an option of the program or a second command of Windows
+/// Terminal, which splits its command line at every ";".
+fn arguments(template: &str, session: &Value, terminal: bool) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for a in split_args(template) {
+        let x = expand_with(&a, session, |v| if terminal { one_line(v).replace(';', "\\;") } else { one_line(v) });
+        if x.starts_with('-') && !a.starts_with('-') {
+            bail!("\"{x}\" would be read as an option, not as a value");
+        }
+        if terminal && x.contains('"') && !a.contains('"') {
+            bail!("Windows Terminal cannot be given a value with a quotation mark");
+        }
+        out.push(x);
+    }
+    Ok(out)
 }
 
 struct Preset {
@@ -96,6 +118,10 @@ pub fn presets() -> Value {
 /// What would be run, for the settings preview and for `launch`.
 pub fn plan(tool: &Value, session: &Value) -> Result<Value> {
     static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^https?://\S+$").unwrap());
+    let host = s(session.get("host"));
+    if ["args", "userArgs"].iter().any(|k| s(tool.get(*k)).contains("{host}")) && !host_ok(&host) {
+        bail!("{}", if host.is_empty() { "This session has no host".to_string() } else { format!("\"{}\" is not a valid host name", one_line(&host)) });
+    }
     if s(tool.get("type")) == "url" {
         let url = expand(&s(tool.get("args")), session);
         if !URL.is_match(&url) {
@@ -107,9 +133,11 @@ pub fn plan(tool: &Value, session: &Value) -> Result<Value> {
     if path.is_empty() {
         bail!("No program set for \"{}\"", s(tool.get("name")));
     }
-    let mut args: Vec<String> = split_args(&s(tool.get("args"))).iter().map(|a| expand(a, session)).collect();
+    let exe = path.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    let terminal = matches!(exe.trim_end_matches(".exe"), "wt" | "wtd" | "windowsterminal");
+    let mut args = arguments(&s(tool.get("args")), session, terminal)?;
     if !s(session.get("username")).is_empty() && !s(tool.get("userArgs")).is_empty() {
-        args.extend(split_args(&s(tool.get("userArgs"))).iter().map(|a| expand(a, session)));
+        args.extend(arguments(&s(tool.get("userArgs")), session, terminal)?);
     }
     Ok(json!({ "type": "program", "path": path, "args": args }))
 }
@@ -137,13 +165,25 @@ mod tests {
 
     #[test]
     fn plans_never_use_a_shell() {
-        let session = json!({ "host": "10.0.0.1; rm -rf /", "port": 2222, "username": "a b", "protocol": "ssh" });
+        let session = json!({ "host": "10.0.0.1", "port": 2222, "username": "a b; x", "protocol": "ssh" });
         let tool = json!({ "type": "program", "name": "PuTTY", "path": "/usr/bin/putty", "args": "-{protocol} {host} -P {port}", "userArgs": "-l {user}" });
         let p = plan(&tool, &session).unwrap();
-        assert_eq!(p["args"], json!(["-ssh", "10.0.0.1; rm -rf /", "-P", "2222", "-l", "a b"]));
+        assert_eq!(p["args"], json!(["-ssh", "10.0.0.1", "-P", "2222", "-l", "a b; x"]));
         let web = json!({ "type": "url", "args": "https://{host}/" });
         assert_eq!(plan(&web, &json!({ "host": "sw1" })).unwrap()["url"], json!("https://sw1/"));
         assert!(plan(&json!({ "type": "url", "args": "file:///etc/passwd" }), &json!({})).is_err());
+        // A host is a host, and a value never an option.
+        for host in ["10.0.0.1; calc", "srv;calc", "-oProxyCommand=calc", "a b", "a\nb", ""] {
+            assert!(plan(&tool, &json!({ "host": host, "protocol": "ssh" })).is_err(), "{host:?}");
+        }
+        for host in ["sw1.lab", "10.0.0.1", "2001:db8::5", "fe80::1%eth0", "węzeł-1", "my_host"] {
+            assert!(plan(&tool, &json!({ "host": host, "protocol": "ssh" })).is_ok(), "{host:?}");
+        }
+        assert!(plan(&tool, &json!({ "host": "sw1", "username": "-load x", "protocol": "ssh" })).is_err());
+        // Windows Terminal runs what follows a ";".
+        let wt = json!({ "type": "program", "name": "wt", "path": "C:\\Users\\me\\WindowsApps\\wt.exe", "args": "ssh -l {user} {host} ; new-tab", "userArgs": "" });
+        assert_eq!(plan(&wt, &json!({ "host": "sw1", "username": "a;calc", "protocol": "ssh" })).unwrap()["args"], json!(["ssh", "-l", "a\\;calc", "sw1", ";", "new-tab"]));
+        assert!(plan(&wt, &json!({ "host": "sw1", "username": "a\" ;calc", "protocol": "ssh" })).is_err());
         assert_eq!(expand("sftp://{userAt}{host}:{port}", &json!({ "host": "h", "username": "u@x", "protocol": "ssh" })), "sftp://u%40x@h:22");
     }
 }
