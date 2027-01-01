@@ -136,48 +136,6 @@
     checkAlignment('welcome + session tree');
     await shot('01-welcome');
 
-    // TEMPORARY: what ConPTY really sends.
-    if (E.platform === 'win32' || E.trace) {
-      const short = (t) => t.replace(/([x ])\1{4,}/g, (m, c) => `<${c === ' ' ? 'sp' : c}*${m.length}>`);
-      const shells = E.platform === 'win32' ? [['cmd.exe', '', '\r', 'for /L %i in (1,1,12) do @echo row-%i ' + 'x'.repeat(90) + '.\r'], ['powershell.exe', '-NoLogo -NoProfile', '\r', '1..12 | ForEach-Object { "row-$_ " + ("x" * 90) + "." }\r']]
-        : [['/bin/sh', '', '\r', 'echo row\r']];
-      for (const [shell, shellArgs, , long] of shells) {
-        App.emit('open-session', { id: null, name: `trace ${shell}`, protocol: 'local', shell, shellArgs });
-        const t = App.active;
-        const b = () => t.term._core._bufferService.buffers.normal;
-        const dump = (what) => {
-          const out = [];
-          for (let i = 0; i < b().lines.length; i++) { const l = b().lines.get(i); const text = l.translateToString(true); if (text || l.isWrapped) out.push(`${i}${l.isWrapped ? 'w' : ''}:${short(text).slice(0, 40)}(${text.length})`); }
-          log(`TRACE ${shell} ${what}: ${t.term.cols}x${t.term.rows} ybase ${b().ybase} y ${b().y} x ${b().x} lines ${b().lines.length} | ${out.join(' | ')}`);
-        };
-        const off = vytty.conn.onData((id, data) => { if (id === t.connId) log(`TRACE ${shell} data ${JSON.stringify(short(data)).slice(0, 3000)}`); });
-        const size = async (cols, rows) => {
-          t.fit.proposeDimensions = () => ({ cols, rows });
-          log(`TRACE ${shell} == to ${cols}x${rows}`);
-          t.fitNow(true);
-          t.term.write('', () => dump('at once'));
-          await wait(700);
-          dump('later');
-        };
-        await wait(3500);
-        dump('started');
-        for (const cmd of ['echo one\r', 'echo two\r']) { t.send(cmd); await wait(400); }
-        dump('two commands');
-        for (const [c, r] of [[95, 18], [95, 36], [47, 36], [95, 36], [95, 6], [95, 36]]) await size(c, r);
-        t.send(long);
-        await wait(1500);
-        dump('long lines');
-        for (const [c, r] of [[47, 36], [30, 36], [70, 36], [95, 36], [95, 10], [60, 20], [95, 36]]) await size(c, r);
-        t.send('echo three\r');
-        await wait(500);
-        dump('the end');
-        off();
-        t.close(true);
-        await wait(300);
-      }
-      log(`TRACE build ${App.info.windowsBuild}`);
-    }
-
     step = 'local shell';
     if (E.platform === 'win32') {
       App.emit('open-session', { id: null, name: 'ps', protocol: 'local', shell: 'powershell.exe', shellArgs: '-NoLogo -NoProfile' });
@@ -584,7 +542,8 @@
         eq([App.Split.dir, names(App.Split.panes)], ['col', names([other, shown])], 'stacked by dragging to the top');
         ok(near(l.height, area.height / 2) && near(r.top, l.bottom, 1) && near(r.width, area.width, 1), `half heights: ${l.height} + ${r.height}`);
         ok(inPane(shown) && inPane(other), 'each terminal fits in its pane (stacked)');
-        other.term.write(`\r\n${Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\r\n')}`);
+        // (Not into the local shell: the console of Windows draws its screen without it.)
+        tB.term.write(`\r\n${Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\r\n')}`);
         await wait(200);
         await shot('10-split-stacked');
         // ...into the middle: one pane again.

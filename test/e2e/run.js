@@ -110,7 +110,7 @@ function netboxServer() {
     VYTTY_DATA_DIR: path.join(work, 'data'),
     VYTTY_E2E: path.join(__dirname, 'driver.js'),
     VYTTY_E2E_OUT: out,
-    VYTTY_E2E_CONFIG: JSON.stringify({ sshPort: ssh.address().port, netboxPort: nb.address().port, platform: process.platform, trace: !!process.env.VYTTY_E2E_TRACE, upload: path.join(work, 'a.txt'), sync: path.join(work, 'sync') }),
+    VYTTY_E2E_CONFIG: JSON.stringify({ sshPort: ssh.address().port, netboxPort: nb.address().port, platform: process.platform, upload: path.join(work, 'a.txt'), sync: path.join(work, 'sync') }),
   };
   const child = spawn(exe, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const pageErrors = [];
