@@ -6,8 +6,8 @@
 
   // The size chosen in the settings, plus Ctrl + / Ctrl - on top of it.
   const fontSize = () => Math.max(6, Math.min(48, App.settings.fontSize + (App.settings.zoom || 0)));
-  // ConPTY (a local shell on Windows) draws the lines anew when its size
-  // changes, so it hears of a new size only when that is final.
+  // ConPTY (a local shell on Windows) draws its screen anew when its size
+  // changes (conpty.js), so it hears of a new size only when that is final.
   const isConPty = (session) => session.protocol === 'local' && App.info.platform === 'win32';
   // What a program may have left behind in the terminal when its connection
   // broke: the other screen, mouse reports, bracketed paste, a hidden cursor...
@@ -93,7 +93,7 @@
         fastScrollModifier: 'shift',
         // A link a program made (OSC 8): like any other, with Ctrl.
         linkHandler: { activate: (e, uri) => { if (e.ctrlKey || e.metaKey) vytty.openExternal(uri); } },
-        ...(isConPty(this.source) && App.info.windowsBuild ? { windowsPty: { backend: 'conpty', buildNumber: App.info.windowsBuild } } : {}),
+        ...(isConPty(this.source) && App.info.windowsBuild ? { windowsPty: { backend: 'conpty', buildNumber: App.info.windowsBuild }, reflowCursorLine: true } : {}),
       });
       this.fit = new FitAddon.FitAddon();
       this.search = new SearchAddon.SearchAddon();
@@ -128,6 +128,16 @@
         }
         return true;
       });
+      // The first thing ConPTY does is to ask where the cursor is.
+      if (isConPty(this.source)) {
+        this.term.parser.registerCsiHandler({ final: 'n' }, (params) => {
+          if (params[0] === 6 && this.console !== this.connId) {
+            this.console = this.connId;
+            VyttyConPty.start(this.term);
+          }
+          return false;
+        });
+      }
       this.hl = new VyttyHighlight.Highlighter(this.hlProfile, App.settings.highlight.customRules);
       this.hl.onMode = () => App.emit('tab-state', this); // Auto found a network device, or left it
 
@@ -395,8 +405,19 @@
     fitNow(now) {
       clearTimeout(this.fitTimer);
       if (!this.wrap.classList.contains('active') || this.disposed) return;
-      if (!now && this.connId && isConPty(this.source)) { this.fitTimer = setTimeout(() => this.fitNow(true), 150); return; }
+      if (this.connId && this.console === this.connId) {
+        if (!now) this.fitTimer = setTimeout(() => this.fitNow(true), 150);
+        else this.term.write('', () => this.fitConsole()); // what waits to be drawn is made for the old size
+        return;
+      }
       try { this.fit.fit(); } catch { /* not visible */ }
+    }
+
+    fitConsole() {
+      if (!this.wrap.classList.contains('active') || this.disposed) return;
+      const size = this.fit.proposeDimensions();
+      if (!size || !size.cols || !size.rows || (size.cols === this.term.cols && size.rows === this.term.rows)) return;
+      VyttyConPty.resize(this.term, size.cols, () => this.fit.fit());
     }
 
     setTitle(t) {

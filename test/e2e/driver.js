@@ -613,29 +613,41 @@
         // A narrower terminal and back again: the text in it is the same.
         tA.activate();
         await wait(300);
-        const lines = () => {
+        const text = () => {
           const b = tA.term.buffer.active;
-          const out = [];
-          for (let i = 0; i < b.length; i++) {
-            const line = b.getLine(i);
-            const text = line.translateToString(true);
-            if (line.isWrapped && out.length) out[out.length - 1] += text; else out.push(text);
-          }
-          return out.map((x) => x.trimEnd()).filter((x) => /^row-\d+ x+$|^vytty-e2e-42$|^\[Vytty /.test(x));
+          let out = '';
+          for (let i = 0; i < b.length; i++) out += b.getLine(i).translateToString(true);
+          return out.replace(/\s+/g, '');
+        };
+        const same = (want, msg) => {
+          const got = text();
+          let k = 0;
+          while (k < got.length && got[k] === want[k]) k++;
+          const at = (x) => JSON.stringify(x.slice(Math.max(0, k - 60), k + 100));
+          ok(got === want, `${msg}: ${got.length} characters instead of ${want.length}, at ${k} ${at(got)} instead of ${at(want)}`);
         };
         tA.send(E.platform === 'win32'
-          ? '1..12 | ForEach-Object { "row-$_ " + ("x" * 90) }\r'
-          : 'i=1; while [ $i -le 12 ]; do echo "row-$i $(printf %090d 0 | tr 0 x)"; i=$((i+1)); done\r');
-        await until(() => lines().some((x) => x.startsWith('row-12 ')), 'twelve long lines');
+          ? '1..12 | ForEach-Object { "row-$_ " + ("x" * 90) + "." }\r'
+          : 'i=1; while [ $i -le 12 ]; do echo "row-$i $(printf %090d 0 | tr 0 x)."; i=$((i+1)); done\r');
+        const rows = Array.from({ length: 12 }, (_, i) => `row-${i + 1}${'x'.repeat(90)}.`).join('');
+        await until(() => text().includes(rows), 'twelve long lines');
         await wait(300);
-        const before = lines();
-        eq(before.filter((x) => x.startsWith('row-')).map((x) => x.length), Array.from({ length: 12 }, (_, i) => `row-${i + 1} `.length + 90), 'the lines before the split');
+        const before = text();
+        eq(before.split('vytty-e2e-42').length, 2, 'the earlier output is there once');
+        if (E.platform === 'win32') ok(/Startedpowershell\.exe.*?in([A-Z]:\\[^>]+?)PS\1>/.test(before), `the console does not write over the first line: ${before.slice(0, 250)}`);
         App.Split.split(tB, 'right');
         await wait(400);
         ok(tA.term.cols < 90, `narrow enough to wrap: ${tA.term.cols} columns`);
+        same(before, 'the text in a narrower terminal');
+        for (const ratio of [0.3, 0.7]) {
+          App.Split.setRatio(ratio);
+          await wait(600);
+          same(before, `the text with the divider at ${ratio}`);
+        }
+        App.Split.setRatio(0.5);
         App.Split.unsplit(tA);
         await wait(800);
-        eq(lines(), before, 'the text after a split and back');
+        same(before, 'the text after a split and back');
         tB.activate();
         await wait(150);
 
