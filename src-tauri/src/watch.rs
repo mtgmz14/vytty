@@ -42,6 +42,19 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("main")
 }
 
+/// Ends the process while the window still runs in its own thread. WebKitGTK
+/// crashes when the C++ libraries are cleaned up under it, so that is left out.
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(code)
+}
+
 /// Closes the window without asking the page.
 pub fn force_close(app: &AppHandle, st: &App) {
     st.allow_close.store(true, Ordering::SeqCst);
@@ -53,7 +66,7 @@ pub fn force_close(app: &AppHandle, st: &App) {
     // A web view that is stuck as well does not keep the process alive.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(5));
-        std::process::exit(0);
+        exit_now(0);
     });
 }
 

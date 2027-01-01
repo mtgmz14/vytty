@@ -6562,6 +6562,7 @@ dependencies = [
  "base64 0.22.1",
  "drag",
  "gtk",
+ "libc",
  "open",
  "serde",
  "serde_json",

@@ -52,9 +52,7 @@ pub fn report(app: &AppHandle, st: &Arc<App>, kind: &str, value: &Value) -> Valu
             // window can report its own code on some platforms).
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                std::process::exit(code);
+                crate::watch::exit_now(code);
             });
         }
         _ => {}
