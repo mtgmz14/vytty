@@ -755,7 +755,7 @@ mod tests {
         let (v, dir) = tmp_vault();
         v.create("master-pw").unwrap();
         v.set("s1", &sec(&[("password", "pw-1")])).unwrap();
-        match v.remember() {
+        let master = match v.remember() {
             Ok(st) => {
                 assert_eq!(st["remembered"], json!(true));
                 let raw = std::fs::read_to_string(&v.remember_file).unwrap();
@@ -777,16 +777,23 @@ mod tests {
                 third.forget();
                 assert_eq!(third.status()["remembered"], json!(false));
                 assert!(Vault::new(dir.join("vault.json")).unlock_remembered().is_err());
+                // The first one still has the old key: it does not write over
+                // the changed vault, and goes on with the new password.
+                assert!(v.change_master("master-pw", "").unwrap_err().to_string().contains("changed on another computer"));
+                v.unlock("other-pw").unwrap();
+                assert_eq!(v.get("s1").unwrap()["password"], json!("pw-1"));
+                "other-pw"
             }
             Err(e) => {
                 assert!(std::env::var_os("VYTTY_EXPECT_OS_KEYSTORE").is_none(), "OS key store failed: {e}");
                 eprintln!("no OS key store here: {e}");
                 assert_eq!(v.status()["remembered"], json!(false));
                 assert!(!v.remember_file.exists());
+                "master-pw"
             }
-        }
+        };
         // A vault without master password has nothing to remember.
-        v.change_master("master-pw", "").unwrap();
+        v.change_master(master, "").unwrap();
         assert!(v.remember().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

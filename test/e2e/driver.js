@@ -779,6 +779,8 @@
       submit(box);
       await until(async () => (await vytty.sessions.get()).sessions.length === 2 * count, 'sessions added');
       const imported = App.tree.sessions.slice(count).find((s) => s.name === 'e2e-switch');
+      // The passwords follow the saved sessions.
+      await until(async () => (await vytty.vault.get(imported.id)).password, 'the imported password', 20000);
       eq([(await vytty.vault.get(imported.id)).password, App.settings.fontSize], ['e2e-pass', originalSize + 1], 'remapped secret, settings unchanged');
       box = await dialog(importButton);
       check(box, 'Add sessions').click();
