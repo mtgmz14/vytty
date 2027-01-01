@@ -114,10 +114,14 @@
     if (E.platform === 'win32') {
       // "Remember on this computer" (ticked by default): DPAPI keeps the key.
       await until(() => App.vault.remembered, 'the remembered master password');
+      // It opens the vault at the next start (tested in vault.rs), not one the
+      // user locked: that needs the password.
       await vytty.vault.lock();
-      await vytty.vault.unlockRemembered();
+      const refused = await vytty.vault.unlockRemembered().then(() => '', (e) => e.message);
+      ok(/was locked/.test(refused), `a locked vault stays locked (${refused})`);
+      await vytty.vault.unlock('master-pw-1');
       await App.refreshVault();
-      ok(App.vault.unlocked && App.vault.remembered, 'unlocked with the remembered key');
+      ok(App.vault.unlocked && App.vault.remembered, 'unlocked with the password, still remembered');
     }
 
     step = 'sessions';
