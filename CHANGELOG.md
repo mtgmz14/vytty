@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.20.0 - unreleased
+## 0.20.0 - 2027-01-01
 
 **The window no longer freezes, and can always be closed**
 - Fast clicking could leave a grey or black window that did not react and could only be ended in the Task Manager.
